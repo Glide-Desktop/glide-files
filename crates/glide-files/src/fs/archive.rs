@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::jobs::{Failure, Progress, Report, Sink, tree_size};
+use super::jobs::{Failure, Progress, Report, Sink, tree_size_until};
 use super::operations::{occupied, remove_recursive, unique_path};
 
 pub const TOOL: &str = "bsdtar";
@@ -290,7 +290,7 @@ fn member(source: &Path) -> Option<(&Path, OsString)> {
 
 pub fn compress(sources: &[PathBuf], dest: &Path, format: Format, sink: &dyn Sink, cancel: &AtomicBool) -> Report {
     let mut report = Report::default();
-    let total: usize = sources.iter().map(|source| tree_size(source).1 + 1).sum();
+    let total: usize = sources.iter().map(|source| tree_size_until(source, cancel).1 + 1).sum();
     let mut run = Run { sink, cancel, progress: Progress { total_items: total, ..Progress::default() } };
     sink.progress(run.progress.clone());
     let (Some(dir), Some(name), Some(first)) = (dest.parent(), dest.file_name(), sources.first()) else {

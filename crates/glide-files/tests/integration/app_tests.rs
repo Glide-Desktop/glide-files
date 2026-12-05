@@ -1585,6 +1585,9 @@ fn a_program_offers_run_and_an_unmarked_one_asks_before_it_starts() {
 
     app.selection = [root.join("job.sh")].into_iter().collect();
     let _ = app.update(Message::KeyMenu);
+    assert!(!labels(&app).iter().any(|label| label == run), "the file is probed off the UI thread");
+    let probed = glide_files::fs::run::probe(&root.join("job.sh"));
+    let _ = app.update(Message::MenuDetails(vec![root.join("job.sh")], Vec::new(), probed));
     let shown = labels(&app);
     assert!(shown.iter().any(|label| label == run) && shown.iter().any(|label| label == in_terminal));
 

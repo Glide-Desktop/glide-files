@@ -408,6 +408,7 @@ pub enum Message {
     MenuTarget(MenuKind),
     PressedBackground,
     ContextMenu(Point),
+    MenuDetails(Vec<PathBuf>, Vec<Offer>, Option<Runnable>),
     Hover(Hover, bool),
     Frame(Instant),
     TerminalAt(PathBuf),
@@ -1576,22 +1577,19 @@ impl App {
                         self.selection.clear();
                     }
                     let chosen = kind == MenuKind::Selection && !self.in_trash();
-                    let (offers, open_with) = if chosen {
-                        let targets = self.targets();
-                        let open_with = !targets.is_empty();
-                        let mut offers = self.extensions.offers(&targets);
-                        offers.retain(|offer| !(archive::available() && matches!(offer.run, Run::Tap { .. })));
-                        (offers, open_with)
-                    } else {
-                        (Vec::new(), false)
-                    };
-                    let picked: Vec<&FileEntry> = self.selected_entries().filter(|_| chosen).take(2).collect();
-                    let runnable = match picked.as_slice() {
-                        [only] if !only.is_dir => run::probe(&only.path),
-                        _ => None,
-                    };
+                    let open_with = chosen && self.selected_entries().next().is_some();
                     self.menu_at = at;
-                    self.menu = Some(Menu { offers, open_with, runnable, ..Menu::new(kind, at) });
+                    self.menu = Some(Menu { open_with, ..Menu::new(kind, at) });
+                    if chosen {
+                        return self.menu_details();
+                    }
+                }
+            }
+            Message::MenuDetails(selected, offers, runnable) => {
+                let current = selected == self.selected();
+                if let Some(menu) = self.menu.as_mut().filter(|menu| current && menu.kind == MenuKind::Selection) {
+                    menu.offers = offers;
+                    menu.runnable = runnable;
                 }
             }
             Message::RunAction(offer) => return self.run_action(*offer),
@@ -3152,6 +3150,36 @@ impl App {
             })
         }));
         Task::batch(tasks)
+    }
+
+    // sniffing and probing read the files, which can hang on FUSE/MTP/SSHFS, so it runs off the UI thread
+    fn menu_details(&self) -> Task<Message> {
+        let extensions = Arc::clone(&self.extensions);
+        let picked: Vec<(PathBuf, bool)> =
+            self.selected_entries().map(|entry| (entry.path.clone(), entry.is_dir)).collect();
+        let sniff = self.selection.len() <= SNIFF_LIMIT;
+        let selected = self.selected();
+        let details = move || {
+            let targets: Vec<Target> = picked
+                .iter()
+                .map(
+                    |(path, is_dir)| {
+                        if sniff { extensions.target(path, *is_dir) } else { extensions.target_named(path, *is_dir) }
+                    },
+                )
+                .collect();
+            let mut offers = extensions.offers(&targets);
+            offers.retain(|offer| !(archive::available() && matches!(offer.run, Run::Tap { .. })));
+            let runnable = match picked.as_slice() {
+                [(path, false)] => run::probe(path),
+                _ => None,
+            };
+            (offers, runnable)
+        };
+        Task::perform(blocking(details), move |details| {
+            let (offers, runnable) = details.unwrap_or_default();
+            Message::MenuDetails(selected, offers, runnable)
+        })
     }
 
     fn targets(&self) -> Vec<Target> {

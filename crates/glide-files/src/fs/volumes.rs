@@ -423,7 +423,8 @@ impl Disks {
             return Err(DiskError::MissingTool(tool));
         }
         if volume.mount.is_some() {
-            self.unmount(volume)?;
+            // not self.unmount: that also locks a LUKS backing device, leaving nothing to repair
+            self.call::<_, ()>(&volume.object, FILESYSTEM, "Unmount", &(options(&[]),))?;
         }
         let repaired: bool = self.call(&volume.object, FILESYSTEM, "Repair", &(options(&[]),))?;
         if !repaired {

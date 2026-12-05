@@ -159,12 +159,21 @@ pub(crate) fn remove_tree(path: &Path, cancel: &AtomicBool) -> io::Result<()> {
     let mounts: Vec<PathBuf> =
         table.lines().filter_map(|line| line.split(' ').nth(1)).map(super::jobs::mount_point).collect();
     let root = std::fs::canonicalize(path)?;
+    let parent = std::fs::symlink_metadata(root.parent().unwrap_or(&root))?;
+    if crosses_mount(&root, &meta, &parent, &mounts) {
+        return Err(io::Error::from_raw_os_error(libc::EBUSY));
+    }
     clear_folder(&root, &meta, &mounts, cancel)?;
     std::fs::remove_dir(path)
 }
 
+fn crosses_mount(path: &Path, meta: &std::fs::Metadata, parent: &std::fs::Metadata, mounts: &[PathBuf]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.dev() != parent.dev() || mounts.iter().any(|mount| mount == path)
+}
+
 fn clear_folder(dir: &Path, meta: &std::fs::Metadata, mounts: &[PathBuf], cancel: &AtomicBool) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
     if mode & 0o700 != 0o700 {
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
@@ -180,7 +189,7 @@ fn clear_folder(dir: &Path, meta: &std::fs::Metadata, mounts: &[PathBuf], cancel
             continue;
         }
         let inner = std::fs::symlink_metadata(&path)?;
-        if inner.dev() != meta.dev() || mounts.contains(&path) {
+        if crosses_mount(&path, &inner, meta, mounts) {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
         clear_folder(&path, &inner, mounts, cancel)?;
@@ -290,4 +299,24 @@ pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
     // SAFETY: `statvfs` returned 0, so it initialised `stat`.
     let stat = unsafe { stat.assume_init() };
     Some((stat.f_bavail * stat.f_frsize, stat.f_blocks * stat.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mount_point_root_is_never_cleared() {
+        let dir = std::env::temp_dir().join(format!("glide-mount-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let meta = std::fs::symlink_metadata(&root).expect("meta");
+        let parent = std::fs::symlink_metadata(root.parent().expect("parent")).expect("parent meta");
+        assert!(!crosses_mount(&root, &meta, &parent, &[]));
+        assert!(crosses_mount(&root, &meta, &parent, std::slice::from_ref(&root)), "a listed mount is refused");
+        let proc = std::fs::symlink_metadata("/proc").expect("proc");
+        let top = std::fs::symlink_metadata("/").expect("root");
+        assert!(crosses_mount(Path::new("/proc"), &proc, &top, &[]), "another device is refused");
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

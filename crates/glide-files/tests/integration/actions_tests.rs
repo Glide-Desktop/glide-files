@@ -429,6 +429,9 @@ fn a_field_code_inside_a_shell_script_is_quoted_for_that_shell() {
     let plain = Codes::Entry { name: String::from("Tool"), icon: None };
     let args = exec_with("sh -c \"evince %f\"", &files, plain);
     assert_eq!(args, [["sh", "-c", "evince '/a/it'\\''s $(id).pdf'"]]);
+    let plain = Codes::Entry { name: String::from("Tool"), icon: None };
+    let args = exec_with("sh -c -- \"evince %f\"", &files, plain);
+    assert_eq!(args, [["sh", "-c", "--", "evince '/a/it'\\''s $(id).pdf'"]]);
 }
 
 #[test]

@@ -270,6 +270,12 @@ fn replacing_an_item_with_itself_or_its_own_folder_is_refused() {
     let report = run(Op::Copy, &[root.join("alias/sub")], &root.join("real"), &sink);
     assert_eq!(report.failures.len(), 1, "nor a folder reached through another path");
     assert_eq!(read(&root.join("real/sub/deep.txt")), "deep");
+
+    std::fs::create_dir(root.join("real/empty")).expect("empty");
+    let sink = Script::answering(&[(Choice::Merge, false)]);
+    let report = run(Op::Move, &[root.join("alias/empty")], &root.join("real"), &sink);
+    assert_eq!(report.failures.len(), 1, "an empty folder merged into itself is refused");
+    assert!(root.join("real/empty").is_dir(), "and never removed");
     let _ = std::fs::remove_dir_all(root);
 }
 

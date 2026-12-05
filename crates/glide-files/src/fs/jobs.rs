@@ -325,11 +325,6 @@ impl Drop for Inside {
 }
 
 #[must_use]
-pub(crate) fn tree_size(path: &Path) -> (u64, usize) {
-    tree_size_until(path, &AtomicBool::new(false))
-}
-
-#[must_use]
 pub(crate) fn tree_size_until(path: &Path, cancel: &AtomicBool) -> (u64, usize) {
     let size = measure(path, cancel);
     (size.bytes, size.items.saturating_sub(1))
@@ -435,11 +430,11 @@ impl Worker<'_> {
                     return None;
                 }
                 Choice::KeepBoth => dest = unique_beside(&dest, meta.is_dir()),
-                Choice::Merge if folders => return self.merge(source, &dest),
                 Choice::Replace | Choice::Merge if removing_takes(&dest, source) => {
                     self.fail(source, &io::Error::new(ErrorKind::InvalidInput, "item over itself"));
                     return None;
                 }
+                Choice::Merge if folders => return self.merge(source, &dest),
                 Choice::Replace | Choice::Merge if !meta.is_dir() && !existing.is_dir() => swap = true,
                 Choice::Replace | Choice::Merge => {
                     let backup = staging_for(&dest);

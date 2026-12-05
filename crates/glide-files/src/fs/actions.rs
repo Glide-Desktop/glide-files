@@ -914,7 +914,11 @@ fn field(code: char, items: &[&Target], desktop: &Path, codes: &Codes) -> Vec<Os
 
 fn shell_script(words: &[String], position: usize) -> bool {
     const SHELLS: [&str; 7] = ["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
-    let Some(flag_at) = position.checked_sub(1) else { return false };
+    let Some(mut flag_at) = position.checked_sub(1) else { return false };
+    if words[flag_at] == "--" {
+        let Some(before) = flag_at.checked_sub(1) else { return false };
+        flag_at = before;
+    }
     let flag = &words[flag_at];
     if !(flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c')) {
         return false;
