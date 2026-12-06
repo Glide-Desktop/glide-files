@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "glide-files"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "glide-app",
  "glide-config",
