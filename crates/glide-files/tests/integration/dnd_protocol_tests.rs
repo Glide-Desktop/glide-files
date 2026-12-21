@@ -550,3 +550,21 @@ fn copy_and_paste_go_through_the_system_clipboard() {
     source.cancelled();
     harness.wait(|harness| harness.seen.contains(&Event::SelectionLost).then_some(()));
 }
+
+#[test]
+fn the_clipboard_objects_outlive_an_app_that_dropped_its_link() {
+    let (mut harness, link) = Harness::start();
+    drop(link);
+    harness.events.close();
+    let device = harness.state.device.clone().expect("device");
+    for round in 0..3 {
+        let offer = harness.offer(&format!("copy\nfile:///tmp/{round}.txt"), &[GNOME, URI_LIST]);
+        device.selection(Some(&offer));
+        let until = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < until {
+            harness.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(device.is_alive(), "the thread let go of its data device; the next offer would kill the window");
+    }
+}

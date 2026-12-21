@@ -51,6 +51,16 @@ pub struct Link {
 }
 
 impl Link {
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (commands, _) = mpsc::channel();
+        Self {
+            commands: Arc::new(Mutex::new(commands)),
+            accepting: Arc::new(AtomicBool::new(true)),
+            wake: Arc::new(wake_fd().expect("eventfd")),
+        }
+    }
+
     pub fn send(&self, command: Command) -> bool {
         let sent = self.commands.lock().unwrap_or_else(PoisonError::into_inner).send(command).is_ok();
         self.wake();
@@ -264,7 +274,7 @@ pub fn serve(
     let wake = Arc::new(wake_fd().ok_or_else(|| String::from("no eventfd"))?);
     let link =
         Link { commands: Arc::new(Mutex::new(commands)), accepting: Arc::clone(&accepting), wake: Arc::clone(&wake) };
-    events.unbounded_send(Event::Ready(link)).map_err(|err| err.to_string())?;
+    let mut parked = events.unbounded_send(Event::Ready(link)).is_err();
     let mut state = State {
         events,
         connection,
@@ -285,13 +295,16 @@ pub fn serve(
         _foreign: foreign,
     };
     loop {
+        if parked {
+            state.accepting.store(false, Ordering::Relaxed);
+        }
         queue.dispatch_pending(&mut state).map_err(|err| err.to_string())?;
         state.answer_hover();
-        loop {
+        while !parked {
             match inbox.try_recv() {
                 Ok(command) => state.handle(command, &qh),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => parked = true,
             }
         }
         queue.flush().map_err(|err| err.to_string())?;
@@ -314,9 +327,7 @@ pub fn serve(
             if ready > 0 && polled[0].revents != 0 {
                 guard.read().map_err(|err| err.to_string())?;
             }
-            if state.events.is_closed() {
-                return Ok(());
-            }
+            parked |= state.events.is_closed();
         }
     }
 }

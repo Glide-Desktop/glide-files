@@ -559,6 +559,9 @@ enum DragArm {
 impl Message {
     #[must_use]
     pub(crate) const fn chooser_allows(&self) -> bool {
+        if let Self::Dnd(event) = self {
+            return matches!(event, dnd::Event::Ready(_));
+        }
         !matches!(
             self,
             Self::Cut
@@ -608,7 +611,6 @@ impl Message {
                 | Self::SubMenuExpired(_)
                 | Self::Menu(_)
                 | Self::MenuStay(_)
-                | Self::Dnd(_)
                 | Self::JobPause(_)
                 | Self::ToggleQueue
                 | Self::ToggleColumn(_)
@@ -5137,6 +5139,16 @@ mod navigation_tests {
         assert!(submenu_kind(&app).is_none() && app.menu.is_some(), "Esc closes the submenu first");
         let _ = app.update(Message::Escape);
         assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn a_file_dialog_keeps_its_wayland_link_but_takes_no_drops() {
+        let (mut app, _) = App::new();
+        app.chooser = Some(crate::chooser::State::new(crate::chooser::Request::default()));
+        let _ = app.update(Message::Dnd(crate::dnd::Event::Ready(crate::dnd::Link::detached())));
+        assert!(app.dnd.is_some(), "dropping the link ends the thread that owns the clipboard objects");
+        let drop = crate::dnd::Event::Drop { paths: vec!["/etc/hostname".into()], at: (0.0, 0.0), moved: false };
+        assert!(!Message::Dnd(drop).chooser_allows());
     }
 
     #[test]
