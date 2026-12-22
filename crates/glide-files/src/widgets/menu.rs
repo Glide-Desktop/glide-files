@@ -7,8 +7,8 @@ use iced::{Element, Point, Size};
 use super::header::{GAP, WINDOW_CONTROL};
 use super::{CONTROL, HEADER_HEIGHT};
 use crate::app::{App, Menu, MenuKind, Message, Step, ViewMode};
-use crate::fs::{Offer, SortBy, Volume};
-use crate::i18n::Key;
+use crate::fs::{FileEntry, Offer, SortBy, Volume};
+use crate::i18n::{Key, Lang};
 use crate::icons::Icon;
 use crate::theme::SP2;
 
@@ -74,221 +74,262 @@ fn offered(offers: &[Offer]) -> Vec<Entry> {
     entries
 }
 
+fn labelled(lang: Lang) -> impl Fn(Key, Message, Icon) -> Entry {
+    move |key, message, icon| Entry::action(key.text(lang), message).glyph(icon.handle())
+}
+
+fn properties(app: &App) -> Entry {
+    labelled(app.lang)(Key::Properties, Message::Properties, Icon::Info).shortcut("Alt+Enter")
+}
+
+fn only_folder(app: &App) -> Option<&FileEntry> {
+    let mut selected = app.selected_entries();
+    selected.next().filter(|entry| entry.is_dir && selected.next().is_none())
+}
+
 #[must_use]
-#[allow(clippy::too_many_lines)] // One declarative entry list per menu kind
 pub fn entries(app: &App, menu: &Menu) -> Vec<Entry> {
-    let kind = &menu.kind;
-    let item = |key: Key, message: Message, icon: Icon| Entry::action(key.text(app.lang), message).glyph(icon.handle());
-    let selected = app.selected();
-    let single = selected.len() == 1;
-    let single_dir = single && app.selected_entries().next().is_some_and(|entry| entry.is_dir);
-    let in_trash = app.in_trash();
-    let properties = item(Key::Properties, Message::Properties, Icon::Info).shortcut("Alt+Enter");
-    match kind {
-        MenuKind::Selection if in_trash => vec![
-            item(Key::Restore, Message::Restore, Icon::Restore)
-                .enabled(selected.iter().any(|path| app.trash.is_top_level(path))),
-            item(Key::DeletePermanently, Message::Delete, Icon::Trash).shortcut("Shift+Delete").danger(),
-            Entry::Separator,
-            properties.enabled(single),
-        ],
-        MenuKind::Selection => {
-            let mut entries = vec![item(Key::Open, Message::OpenSelection, Icon::Open).shortcut("Enter")];
-            if let Some(runnable) = &menu.runnable {
-                entries.push(item(Key::Run, Message::Run(false), Icon::Play));
-                if runnable.runs_in_terminal() {
-                    entries.push(item(Key::RunInTerminal, Message::Run(true), Icon::Terminal));
-                }
-            }
-            if menu.open_with {
-                entries.push(item(Key::OpenWith, Message::SubMenu(MenuKind::OpenWith), Icon::Apps).cascades());
-            }
-            if single_dir {
-                entries.push(item(Key::OpenInNewTab, Message::NewTab(Some(selected[0].clone())), Icon::Tab));
-                entries.push(item(Key::OpenInNewWindow, Message::NewWindow(Some(selected[0].clone())), Icon::Window));
-            }
-            if let (true, [found]) = (app.is_searching(), selected.as_slice()) {
-                entries.push(item(Key::ShowInFolder, Message::Reveal(found.clone()), Icon::Folder));
-            }
-            entries.extend([
-                Entry::Separator,
-                item(Key::Cut, Message::Cut, Icon::Cut).shortcut("Ctrl+X"),
-                item(Key::Copy, Message::Copy, Icon::Copy).shortcut("Ctrl+C"),
-                item(Key::Duplicate, Message::Duplicate, Icon::Duplicate).shortcut("Ctrl+D"),
-                item(Key::Rename, Message::Rename, Icon::Pencil).shortcut("F2"),
-                Entry::Separator,
-            ]);
-            if crate::fs::archive::available() {
-                let archives =
-                    app.selected_entries().all(|entry| !entry.is_dir && crate::fs::archive::is_archive(&entry.path));
-                if archives {
-                    entries.push(item(Key::ExtractHere, Message::Extract, Icon::Extract));
-                }
-                entries.push(item(Key::Compress, Message::Compress, Icon::Compress));
-            }
-            entries.extend([
-                item(Key::MoreActions, Message::SubMenu(MenuKind::More), Icon::More).cascades(),
-                Entry::Separator,
-                tag_swatches(app),
-                Entry::Separator,
-                item(Key::MoveToTrash, Message::Trash, Icon::Trash).shortcut("Delete").danger(),
-            ]);
-            if single {
-                entries.push(properties);
-            }
-            entries
-        }
-        MenuKind::More => {
-            let mut entries = vec![
-                item(Key::CreateLink, Message::CreateLink, Icon::Link),
-                item(Key::CopyPath, Message::CopyPath, Icon::Path).shortcut("Ctrl+Shift+C"),
-                item(Key::EditTags, Message::EditTags, Icon::Tag),
-            ];
-            if single_dir {
-                entries.push(item(Key::OpenInTerminal, Message::Terminal, Icon::Terminal));
-                if bookmarkable(app, &selected[0]) {
-                    entries.push(item(Key::AddBookmark, Message::AddBookmark(selected[0].clone()), Icon::Star));
-                }
-            }
-            entries.extend(offered(&menu.offers));
-            entries
-        }
-        MenuKind::Background if in_trash => vec![
-            item(Key::EmptyTrash, Message::EmptyTrash, Icon::Trash).danger().enabled(app.trash_count > 0),
-            Entry::Separator,
-            item(Key::SelectAll, Message::SelectAll, Icon::SelectAll).shortcut("Ctrl+A"),
-            item(Key::InvertSelection, Message::InvertSelection, Icon::Invert).shortcut("Ctrl+Shift+I"),
-        ],
-        MenuKind::Background => vec![
-            item(Key::NewFolder, Message::NewFolder, Icon::FolderPlus).shortcut("Ctrl+Shift+N"),
-            item(Key::NewDocument, Message::SubMenu(MenuKind::Templates), Icon::FilePlus).cascades(),
-            Entry::Separator,
-            item(Key::Paste, Message::Paste, Icon::Paste).shortcut("Ctrl+V"),
-            item(Key::SelectAll, Message::SelectAll, Icon::SelectAll).shortcut("Ctrl+A"),
-            item(Key::InvertSelection, Message::InvertSelection, Icon::Invert).shortcut("Ctrl+Shift+I"),
-            item(Key::SelectMatching, Message::SelectPattern, Icon::Filter)
-                .shortcut("Ctrl+S")
-                .enabled(!app.entries.is_empty()),
-            Entry::Separator,
-            item(Key::OpenInTerminal, Message::Terminal, Icon::Terminal),
-            item(Key::AddBookmark, Message::BookmarkHere, Icon::Star)
-                .shortcut("Ctrl+B")
-                .enabled(bookmarkable(app, &app.current)),
-            Entry::Separator,
-            item(Key::FolderProperties, Message::Properties, Icon::Info),
-        ],
-        MenuKind::Location(path) => {
-            let mut entries = vec![
-                item(Key::Open, Message::Navigate(path.clone()), Icon::Open),
-                item(Key::OpenInNewTab, Message::NewTab(Some(path.clone())), Icon::Tab),
-                item(Key::OpenInNewWindow, Message::NewWindow(Some(path.clone())), Icon::Window),
-                item(Key::OpenInTerminal, Message::TerminalAt(path.clone()), Icon::Terminal)
-                    .enabled(!app.trash.contains(path)),
-                item(Key::CopyPath, Message::CopyText(path.display().to_string()), Icon::Path),
-                Entry::Separator,
-            ];
-            if app.is_bookmarked(path) {
-                entries.push(item(Key::RemoveBookmark, Message::RemoveBookmark(path.clone()), Icon::Star));
-                entries.push(Entry::Separator);
-            } else if bookmarkable(app, path) {
-                entries.push(item(Key::AddBookmark, Message::AddBookmark(path.clone()), Icon::Star));
-                entries.push(Entry::Separator);
-            }
-            if *path == app.trash.files() {
-                entries.push(
-                    item(Key::EmptyTrash, Message::EmptyTrash, Icon::Trash).danger().enabled(app.trash_count > 0),
-                );
-                entries.push(Entry::Separator);
-            }
-            entries.push(item(Key::Properties, Message::PropertiesOf(path.clone()), Icon::Info));
-            entries
-        }
+    match &menu.kind {
+        MenuKind::Selection if app.in_trash() => trashed_entries(app),
+        MenuKind::Selection => selection_entries(app, menu),
+        MenuKind::More => more_entries(app, menu),
+        MenuKind::Background if app.in_trash() => trash_background_entries(app),
+        MenuKind::Background => background_entries(app),
+        MenuKind::Location(path) => location_entries(app, path),
         MenuKind::Volume(object) => app.volume(object).map(|volume| volume_entries(app, volume)).unwrap_or_default(),
-        MenuKind::Options => {
-            let (level, levels) = app.zoom_level();
-            let zoom = Entry::stepper(
-                Key::Zoom.text(app.lang),
-                format!("{} %", app.metrics().percent(app.view)),
-                (level > 0).then_some(Message::Zoom(-1)),
-                (level + 1 < levels).then_some(Message::Zoom(1)),
-            )
-            .glyph(Icon::Zoom.handle());
-            let mut entries = vec![
-                item(Key::NewTab, Message::NewTab(None), Icon::Tab).shortcut("Ctrl+T"),
-                item(Key::NewWindow, Message::NewWindow(None), Icon::Window).shortcut("Ctrl+N"),
-                Entry::Separator,
-                Entry::heading(Key::ViewAs.text(app.lang)),
-                zoom,
-                item(Key::ShowHidden, Message::ToggleHidden, Icon::Eye).shortcut("Ctrl+H").checked(app.show_hidden),
-                item(Key::InspectorPanel, Message::ToggleInspector, Icon::Panel)
-                    .shortcut("Ctrl+I")
-                    .checked(app.inspector_shown())
-                    .enabled(app.inspector_fits()),
-                item(Key::Columns, Message::SubMenu(MenuKind::Columns), Icon::Columns)
-                    .cascades()
-                    .enabled(app.view == ViewMode::List),
-                Entry::Separator,
-                Entry::heading(Key::SortBy.text(app.lang)),
-            ];
-            entries.extend(
-                SortBy::ALL
-                    .into_iter()
-                    .map(|by| item(sort_key(by), Message::SortKey(by), sort_icon(by)).checked(app.sort.by == by)),
-            );
-            entries.extend([
-                item(Key::Reversed, Message::ToggleReverse, Icon::Sort).checked(!app.sort.ascending),
-                Entry::Separator,
-                item(Key::QueueOperations, Message::ToggleQueue, Icon::Queue).checked(app.queue),
-                item(Key::EnterPath, Message::EditPath, Icon::Path).shortcut("Ctrl+L"),
-                Entry::Separator,
-                item(Key::Shortcuts, Message::ShowShortcuts, Icon::Keyboard).shortcut("F1"),
-            ]);
-            entries
-        }
-        MenuKind::Templates => {
-            let mut entries = vec![item(Key::NewFile, Message::NewFile, Icon::FilePlus)];
-            let root = crate::fs::templates_dir().unwrap_or_default();
-            entries.extend(app.templates.iter().map(|template| {
-                let shown = template.strip_prefix(&root).unwrap_or(template);
-                let glyph = crate::fs::FileCategory::classify(template, false, 0).icon();
-                Entry::action(shown.display().to_string(), Message::NewFromTemplate(template.clone()))
-                    .glyph(glyph.handle())
-            }));
-            entries.extend([Entry::Separator, item(Key::OpenTemplates, Message::OpenTemplates, Icon::Folder)]);
-            entries
-        }
-        MenuKind::Tags => {
-            let picked: Vec<_> = app.selected_entries().collect();
-            let mut entries: Vec<Entry> = crate::fs::tags::Color::ALL
-                .into_iter()
-                .map(|color| {
-                    let on = !picked.is_empty()
-                        && picked.iter().all(|entry| crate::fs::tags::colors(&entry.tags).contains(&color));
-                    Entry::action(color_key(color).text(app.lang), Message::ToggleTag(color))
-                        .swatch(super::content::tag_color(color))
-                        .checked(on)
-                })
-                .collect();
-            entries.extend([Entry::Separator, item(Key::EditTags, Message::EditTags, Icon::Tag)]);
-            entries
-        }
-        MenuKind::OpenWith => {
-            let mut entries: Vec<Entry> = offered(&menu.offers).into_iter().skip(1).collect();
-            if !entries.is_empty() {
-                entries.push(Entry::Separator);
-            }
-            entries.push(item(Key::OtherApp, Message::OpenWithDialog, Icon::Search));
-            entries
-        }
-        MenuKind::Columns => crate::config::ListColumn::ALL
-            .into_iter()
-            .map(|column| {
-                Entry::action(super::content::column_label(column, app.lang), Message::ToggleColumn(column))
-                    .glyph(Icon::Columns.handle())
-                    .checked(app.columns.contains(&column))
-            })
-            .collect(),
+        MenuKind::Options => options_entries(app),
+        MenuKind::Templates => template_entries(app),
+        MenuKind::Tags => tag_entries(app),
+        MenuKind::OpenWith => open_with_entries(app, menu),
+        MenuKind::Columns => column_entries(app),
     }
+}
+
+fn trashed_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    vec![
+        item(Key::Restore, Message::Restore, Icon::Restore)
+            .enabled(app.selected_entries().any(|entry| app.trash.is_top_level(&entry.path))),
+        item(Key::DeletePermanently, Message::Delete, Icon::Trash).shortcut("Shift+Delete").danger(),
+        Entry::Separator,
+        properties(app).enabled(app.selected_entries().count() == 1),
+    ]
+}
+
+fn selection_entries(app: &App, menu: &Menu) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let selected: Vec<&FileEntry> = app.selected_entries().collect();
+    let folder = only_folder(app);
+    let mut entries = vec![item(Key::Open, Message::OpenSelection, Icon::Open).shortcut("Enter")];
+    if let Some(runnable) = &menu.runnable {
+        entries.push(item(Key::Run, Message::Run(false), Icon::Play));
+        if runnable.runs_in_terminal() {
+            entries.push(item(Key::RunInTerminal, Message::Run(true), Icon::Terminal));
+        }
+    }
+    if menu.open_with {
+        entries.push(item(Key::OpenWith, Message::SubMenu(MenuKind::OpenWith), Icon::Apps).cascades());
+    }
+    if let Some(folder) = folder {
+        entries.push(item(Key::OpenInNewTab, Message::NewTab(Some(folder.path.clone())), Icon::Tab));
+        entries.push(item(Key::OpenInNewWindow, Message::NewWindow(Some(folder.path.clone())), Icon::Window));
+    }
+    if let (true, [found]) = (app.is_searching(), selected.as_slice()) {
+        entries.push(item(Key::ShowInFolder, Message::Reveal(found.path.clone()), Icon::Folder));
+    }
+    entries.extend([
+        Entry::Separator,
+        item(Key::Cut, Message::Cut, Icon::Cut).shortcut("Ctrl+X"),
+        item(Key::Copy, Message::Copy, Icon::Copy).shortcut("Ctrl+C"),
+        item(Key::Duplicate, Message::Duplicate, Icon::Duplicate).shortcut("Ctrl+D"),
+        item(Key::Rename, Message::Rename, Icon::Pencil).shortcut("F2"),
+        Entry::Separator,
+    ]);
+    if crate::fs::archive::available() {
+        let archives = selected.iter().all(|entry| !entry.is_dir && crate::fs::archive::is_archive(&entry.path));
+        if archives {
+            entries.push(item(Key::ExtractHere, Message::Extract, Icon::Extract));
+        }
+        entries.push(item(Key::Compress, Message::Compress, Icon::Compress));
+    }
+    entries.extend([
+        item(Key::MoreActions, Message::SubMenu(MenuKind::More), Icon::More).cascades(),
+        Entry::Separator,
+        tag_swatches(app),
+        Entry::Separator,
+        item(Key::MoveToTrash, Message::Trash, Icon::Trash).shortcut("Delete").danger(),
+    ]);
+    if selected.len() == 1 {
+        entries.push(properties(app));
+    }
+    entries
+}
+
+fn more_entries(app: &App, menu: &Menu) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let mut entries = vec![
+        item(Key::CreateLink, Message::CreateLink, Icon::Link),
+        item(Key::CopyPath, Message::CopyPath, Icon::Path).shortcut("Ctrl+Shift+C"),
+        item(Key::EditTags, Message::EditTags, Icon::Tag),
+    ];
+    if let Some(folder) = only_folder(app) {
+        entries.push(item(Key::OpenInTerminal, Message::Terminal, Icon::Terminal));
+        if bookmarkable(app, &folder.path) {
+            entries.push(item(Key::AddBookmark, Message::AddBookmark(folder.path.clone()), Icon::Star));
+        }
+    }
+    entries.extend(offered(&menu.offers));
+    entries
+}
+
+fn trash_background_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    vec![
+        item(Key::EmptyTrash, Message::EmptyTrash, Icon::Trash).danger().enabled(app.trash_count > 0),
+        Entry::Separator,
+        item(Key::SelectAll, Message::SelectAll, Icon::SelectAll).shortcut("Ctrl+A"),
+        item(Key::InvertSelection, Message::InvertSelection, Icon::Invert).shortcut("Ctrl+Shift+I"),
+    ]
+}
+
+fn background_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    vec![
+        item(Key::NewFolder, Message::NewFolder, Icon::FolderPlus).shortcut("Ctrl+Shift+N"),
+        item(Key::NewDocument, Message::SubMenu(MenuKind::Templates), Icon::FilePlus).cascades(),
+        Entry::Separator,
+        item(Key::Paste, Message::Paste, Icon::Paste).shortcut("Ctrl+V"),
+        item(Key::SelectAll, Message::SelectAll, Icon::SelectAll).shortcut("Ctrl+A"),
+        item(Key::InvertSelection, Message::InvertSelection, Icon::Invert).shortcut("Ctrl+Shift+I"),
+        item(Key::SelectMatching, Message::SelectPattern, Icon::Filter)
+            .shortcut("Ctrl+S")
+            .enabled(!app.entries.is_empty()),
+        Entry::Separator,
+        item(Key::OpenInTerminal, Message::Terminal, Icon::Terminal),
+        item(Key::AddBookmark, Message::BookmarkHere, Icon::Star)
+            .shortcut("Ctrl+B")
+            .enabled(bookmarkable(app, &app.current)),
+        Entry::Separator,
+        item(Key::FolderProperties, Message::Properties, Icon::Info),
+    ]
+}
+
+fn location_entries(app: &App, path: &Path) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let mut entries = vec![
+        item(Key::Open, Message::Navigate(path.to_path_buf()), Icon::Open),
+        item(Key::OpenInNewTab, Message::NewTab(Some(path.to_path_buf())), Icon::Tab),
+        item(Key::OpenInNewWindow, Message::NewWindow(Some(path.to_path_buf())), Icon::Window),
+        item(Key::OpenInTerminal, Message::TerminalAt(path.to_path_buf()), Icon::Terminal)
+            .enabled(!app.trash.contains(path)),
+        item(Key::CopyPath, Message::CopyText(path.display().to_string()), Icon::Path),
+        Entry::Separator,
+    ];
+    if app.is_bookmarked(path) {
+        entries.push(item(Key::RemoveBookmark, Message::RemoveBookmark(path.to_path_buf()), Icon::Star));
+        entries.push(Entry::Separator);
+    } else if bookmarkable(app, path) {
+        entries.push(item(Key::AddBookmark, Message::AddBookmark(path.to_path_buf()), Icon::Star));
+        entries.push(Entry::Separator);
+    }
+    if path == app.trash.files() {
+        entries.push(item(Key::EmptyTrash, Message::EmptyTrash, Icon::Trash).danger().enabled(app.trash_count > 0));
+        entries.push(Entry::Separator);
+    }
+    entries.push(item(Key::Properties, Message::PropertiesOf(path.to_path_buf()), Icon::Info));
+    entries
+}
+
+fn options_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let (level, levels) = app.zoom_level();
+    let zoom = Entry::stepper(
+        Key::Zoom.text(app.lang),
+        format!("{} %", app.metrics().percent(app.view)),
+        (level > 0).then_some(Message::Zoom(-1)),
+        (level + 1 < levels).then_some(Message::Zoom(1)),
+    )
+    .glyph(Icon::Zoom.handle());
+    let mut entries = vec![
+        item(Key::NewTab, Message::NewTab(None), Icon::Tab).shortcut("Ctrl+T"),
+        item(Key::NewWindow, Message::NewWindow(None), Icon::Window).shortcut("Ctrl+N"),
+        Entry::Separator,
+        Entry::heading(Key::ViewAs.text(app.lang)),
+        zoom,
+        item(Key::ShowHidden, Message::ToggleHidden, Icon::Eye).shortcut("Ctrl+H").checked(app.show_hidden),
+        item(Key::InspectorPanel, Message::ToggleInspector, Icon::Panel)
+            .shortcut("Ctrl+I")
+            .checked(app.inspector_shown())
+            .enabled(app.inspector_fits()),
+        item(Key::Columns, Message::SubMenu(MenuKind::Columns), Icon::Columns)
+            .cascades()
+            .enabled(app.view == ViewMode::List),
+        Entry::Separator,
+        Entry::heading(Key::SortBy.text(app.lang)),
+    ];
+    entries.extend(
+        SortBy::ALL
+            .into_iter()
+            .map(|by| item(sort_key(by), Message::SortKey(by), sort_icon(by)).checked(app.sort.by == by)),
+    );
+    entries.extend([
+        item(Key::Reversed, Message::ToggleReverse, Icon::Sort).checked(!app.sort.ascending),
+        Entry::Separator,
+        item(Key::QueueOperations, Message::ToggleQueue, Icon::Queue).checked(app.queue),
+        item(Key::EnterPath, Message::EditPath, Icon::Path).shortcut("Ctrl+L"),
+        Entry::Separator,
+        item(Key::Shortcuts, Message::ShowShortcuts, Icon::Keyboard).shortcut("F1"),
+    ]);
+    entries
+}
+
+fn template_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let mut entries = vec![item(Key::NewFile, Message::NewFile, Icon::FilePlus)];
+    let root = crate::fs::templates_dir().unwrap_or_default();
+    entries.extend(app.templates.iter().map(|template| {
+        let shown = template.strip_prefix(&root).unwrap_or(template);
+        let glyph = crate::fs::FileCategory::classify(template, false, 0).icon();
+        Entry::action(shown.display().to_string(), Message::NewFromTemplate(template.clone())).glyph(glyph.handle())
+    }));
+    entries.extend([Entry::Separator, item(Key::OpenTemplates, Message::OpenTemplates, Icon::Folder)]);
+    entries
+}
+
+fn tag_entries(app: &App) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let picked: Vec<_> = app.selected_entries().collect();
+    let mut entries: Vec<Entry> = crate::fs::tags::Color::ALL
+        .into_iter()
+        .map(|color| {
+            Entry::action(color_key(color).text(app.lang), Message::ToggleTag(color))
+                .swatch(super::content::tag_color(color))
+                .checked(all_tagged(&picked, color))
+        })
+        .collect();
+    entries.extend([Entry::Separator, item(Key::EditTags, Message::EditTags, Icon::Tag)]);
+    entries
+}
+
+fn open_with_entries(app: &App, menu: &Menu) -> Vec<Entry> {
+    let item = labelled(app.lang);
+    let mut entries: Vec<Entry> = offered(&menu.offers).into_iter().skip(1).collect();
+    if !entries.is_empty() {
+        entries.push(Entry::Separator);
+    }
+    entries.push(item(Key::OtherApp, Message::OpenWithDialog, Icon::Search));
+    entries
+}
+
+fn column_entries(app: &App) -> Vec<Entry> {
+    crate::config::ListColumn::ALL
+        .into_iter()
+        .map(|column| {
+            Entry::action(super::content::column_label(column, app.lang), Message::ToggleColumn(column))
+                .glyph(Icon::Columns.handle())
+                .checked(app.columns.contains(&column))
+        })
+        .collect()
 }
 
 const fn sort_icon(by: SortBy) -> Icon {
@@ -300,6 +341,10 @@ const fn sort_icon(by: SortBy) -> Icon {
     }
 }
 
+fn all_tagged(picked: &[&FileEntry], color: crate::fs::tags::Color) -> bool {
+    !picked.is_empty() && picked.iter().all(|entry| crate::fs::tags::colors(&entry.tags).contains(&color))
+}
+
 fn tag_swatches(app: &App) -> Entry {
     let picked: Vec<_> = app.selected_entries().collect();
     Entry::swatches(
@@ -308,8 +353,7 @@ fn tag_swatches(app: &App) -> Entry {
             .map(|color| sdk::Swatch {
                 label: color_key(color).text(app.lang).to_string(),
                 color: super::content::tag_color(color),
-                on: !picked.is_empty()
-                    && picked.iter().all(|entry| crate::fs::tags::colors(&entry.tags).contains(&color)),
+                on: all_tagged(&picked, color),
                 message: Message::ToggleTag(color),
             })
             .collect(),

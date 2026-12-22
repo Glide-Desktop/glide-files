@@ -6,254 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::operations::{occupied, remove_recursive, remove_tree, rename_noreplace, unique_path};
+use super::tree::{Inside, Size, inside, is_special, measure, removing_takes};
+use super::{Answer, Choice, Failure, Op, Progress, Question, Report, Sink};
+use crate::fs::operations::{occupied, remove_recursive, remove_tree, rename_noreplace, unique_path};
 
 const CHUNK: u64 = 4 << 20;
 const REPORT_EVERY: Duration = Duration::from_millis(80);
-pub const PER_DEVICE: usize = 2;
-
-#[must_use]
-pub fn admits(running: &[&[u64]], wanted: &[u64], one_at_a_time: bool) -> bool {
-    if one_at_a_time {
-        return running.is_empty();
-    }
-    wanted.iter().all(|device| running.iter().filter(|devices| devices.contains(device)).count() < PER_DEVICE)
-}
-
-#[must_use]
-pub fn devices(paths: &[PathBuf], target: Option<&Path>) -> Vec<u64> {
-    let table = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    let points: Vec<PathBuf> =
-        table.lines().filter_map(|line| line.split_whitespace().nth(1)).map(mount_point).collect();
-    on_disks(&points, paths, target)
-}
-
-#[must_use]
-pub fn on_disks(points: &[PathBuf], paths: &[PathBuf], target: Option<&Path>) -> Vec<u64> {
-    let mut found: Vec<u64> = paths
-        .iter()
-        .map(|path| path.parent().unwrap_or(path))
-        .chain(target)
-        .map(|path| {
-            use std::hash::{Hash, Hasher};
-            let point = points
-                .iter()
-                .filter(|point| path.starts_with(point))
-                .max_by_key(|point| point.as_os_str().len())
-                .map_or(Path::new(""), PathBuf::as_path);
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            point.hash(&mut hasher);
-            hasher.finish()
-        })
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    found
-}
-
-pub(crate) fn mount_point(field: &str) -> PathBuf {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let octal = bytes.get(index + 1..index + 4).and_then(|digits| {
-            let text = std::str::from_utf8(digits).ok()?;
-            u8::from_str_radix(text, 8).ok()
-        });
-        match (bytes[index], octal) {
-            (b'\\', Some(byte)) => {
-                out.push(byte);
-                index += 4;
-            }
-            (byte, _) => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Op {
-    Copy,
-    Move,
-    Delete,
-    Trash,
-    Extract,
-    Compress(super::archive::Format),
-}
-
-impl Op {
-    #[must_use]
-    pub const fn places(self) -> bool {
-        matches!(self, Self::Copy | Self::Move | Self::Extract | Self::Compress(_))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    Replace,
-    Merge,
-    Skip,
-    KeepBoth,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Answer {
-    pub choice: Choice,
-    pub for_all: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Question {
-    pub source: PathBuf,
-    pub dest: PathBuf,
-    pub folders: bool,
-    pub incoming: Option<Stamp>,
-    pub existing: Option<Stamp>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stamp {
-    pub size: u64,
-    pub modified: Option<std::time::SystemTime>,
-}
-
-impl Stamp {
-    #[must_use]
-    pub fn of(path: &Path) -> Option<Self> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        Some(Self { size: meta.len(), modified: meta.modified().ok() })
-    }
-}
-
-impl Question {
-    #[must_use]
-    pub fn new(source: &Path, dest: &Path, folders: bool) -> Self {
-        Self {
-            source: source.to_path_buf(),
-            dest: dest.to_path_buf(),
-            folders,
-            incoming: Stamp::of(source),
-            existing: Stamp::of(dest),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Progress {
-    pub bytes: u64,
-    pub total_bytes: u64,
-    pub items: usize,
-    pub total_items: usize,
-    pub current: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Meter {
-    last: Option<(Instant, u64)>,
-    rate: f64,
-    paused: bool,
-}
-
-impl Meter {
-    const WINDOW: Duration = Duration::from_millis(400);
-
-    pub fn sample(&mut self, bytes: u64, now: Instant) {
-        if self.paused {
-            return;
-        }
-        let Some((at, before)) = self.last else {
-            self.last = Some((now, bytes));
-            return;
-        };
-        let elapsed = now.saturating_duration_since(at);
-        if elapsed < Self::WINDOW {
-            return;
-        }
-        let current = bytes.saturating_sub(before) as f64 / elapsed.as_secs_f64();
-        self.rate = if self.rate > 0.0 { self.rate * 0.6 + current * 0.4 } else { current };
-        self.last = Some((now, bytes));
-    }
-
-    pub fn pause(&mut self, paused: bool) {
-        self.paused = paused;
-        self.last = None;
-    }
-
-    #[must_use]
-    pub const fn is_paused(&self) -> bool {
-        self.paused
-    }
-
-    #[must_use]
-    pub fn rate(&self) -> Option<f64> {
-        (!self.paused && self.rate >= 1.0).then_some(self.rate)
-    }
-
-    #[must_use]
-    pub fn eta(&self, remaining: u64) -> Option<Duration> {
-        self.rate().map(|rate| Duration::from_secs_f64(remaining as f64 / rate))
-    }
-}
-
-impl Progress {
-    #[must_use]
-    pub fn fraction(&self) -> f32 {
-        if self.total_bytes > 0 {
-            (self.bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
-        } else if self.total_items > 0 {
-            (self.items as f64 / self.total_items as f64).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure {
-    pub path: PathBuf,
-    pub kind: ErrorKind,
-    pub message: String,
-}
-
-impl Failure {
-    pub(crate) fn new(path: &Path, err: &io::Error) -> Self {
-        Self { path: path.to_path_buf(), kind: err.kind(), message: err.to_string() }
-    }
-
-    #[must_use]
-    pub fn error(&self) -> io::Error {
-        io::Error::new(self.kind, self.message.clone())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Report {
-    pub done: Vec<(PathBuf, PathBuf)>,
-    pub failures: Vec<Failure>,
-    pub cancelled: bool,
-}
-
-pub trait Sink {
-    fn progress(&self, progress: Progress);
-    fn ask(&self, question: Question) -> Answer;
-    fn paused(&self) -> bool {
-        false
-    }
-}
-
-fn hold(sink: &dyn Sink, cancel: &AtomicBool) {
-    while sink.paused() && !cancel.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(60));
-    }
-}
-
-fn name_of(path: &Path) -> Option<String> {
-    path.file_name().map(|name| name.to_string_lossy().into_owned())
-}
 
 struct Worker<'a> {
     op: Op,
@@ -267,105 +25,6 @@ struct Worker<'a> {
     known: HashMap<PathBuf, Size>,
     placed: Vec<(PathBuf, PathBuf)>,
     halted: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Size {
-    bytes: u64,
-    items: usize,
-}
-
-fn measure(path: &Path, cancel: &AtomicBool) -> Size {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Size::default();
-    };
-    let mut size = Size { bytes: if meta.is_file() { meta.len() } else { 0 }, items: 1 };
-    if meta.is_dir()
-        && let Some(_inside) = Inside::enter(&meta)
-        && let Ok(children) = std::fs::read_dir(path)
-    {
-        for child in children.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let inner = measure(&child.path(), cancel);
-            size.bytes += inner.bytes;
-            size.items += inner.items;
-        }
-    }
-    size
-}
-
-thread_local! {
-    static ANCESTORS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct Inside;
-
-impl Inside {
-    fn enter(meta: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let key = (meta.dev(), meta.ino());
-        ANCESTORS.with_borrow_mut(|ancestors| {
-            if ancestors.contains(&key) {
-                return None;
-            }
-            ancestors.push(key);
-            Some(Self)
-        })
-    }
-}
-
-impl Drop for Inside {
-    fn drop(&mut self) {
-        ANCESTORS.with_borrow_mut(|ancestors| {
-            ancestors.pop();
-        });
-    }
-}
-
-#[must_use]
-pub(crate) fn tree_size_until(path: &Path, cancel: &AtomicBool) -> (u64, usize) {
-    let size = measure(path, cancel);
-    (size.bytes, size.items.saturating_sub(1))
-}
-
-fn is_special(meta: &std::fs::Metadata) -> bool {
-    let kind = meta.file_type();
-    !(kind.is_file() || kind.is_dir() || kind.is_symlink())
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn inside(target: &Path, source: &Path) -> bool {
-    canonical(target).starts_with(canonical(source))
-}
-
-fn removing_takes(dest: &Path, source: &Path) -> bool {
-    let dest = match (dest.parent(), dest.file_name()) {
-        (Some(parent), Some(name)) => canonical(parent).join(name),
-        _ => dest.to_path_buf(),
-    };
-    canonical(source).starts_with(dest)
-}
-
-fn staging_for(dest: &Path) -> PathBuf {
-    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
-        return dest.to_path_buf();
-    };
-    let mut hidden = std::ffi::OsString::from(".");
-    hidden.push(name);
-    hidden.push(".part");
-    unique_path(dir, &hidden, false, occupied)
-}
-
-fn unique_beside(dest: &Path, is_dir: bool) -> PathBuf {
-    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
-        return dest.to_path_buf();
-    };
-    unique_path(dir, name, !is_dir, occupied)
 }
 
 impl Worker<'_> {
@@ -619,7 +278,7 @@ impl Worker<'_> {
             }
             Err(err) => self.fail(source, &err),
         }
-        super::xattr::copy(source, dest);
+        crate::fs::xattr::copy(source, dest);
         let _ = std::fs::set_permissions(dest, meta.permissions());
         if let (Ok(modified), Ok(file)) = (meta.modified(), File::open(dest)) {
             let _ = file.set_modified(modified);
@@ -647,7 +306,7 @@ impl Worker<'_> {
         if self.op == Op::Move {
             output.sync_all()?;
         }
-        super::xattr::copy(source, dest);
+        crate::fs::xattr::copy(source, dest);
         let _ = output.set_permissions(std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777));
         if let Ok(modified) = meta.modified() {
             let _ = output.set_modified(modified);
@@ -655,6 +314,33 @@ impl Worker<'_> {
         self.advance(0, 1);
         Ok(())
     }
+}
+
+fn hold(sink: &dyn Sink, cancel: &AtomicBool) {
+    while sink.paused() && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+fn name_of(path: &Path) -> Option<String> {
+    path.file_name().map(|name| name.to_string_lossy().into_owned())
+}
+
+fn staging_for(dest: &Path) -> PathBuf {
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return dest.to_path_buf();
+    };
+    let mut hidden = std::ffi::OsString::from(".");
+    hidden.push(name);
+    hidden.push(".part");
+    unique_path(dir, &hidden, false, occupied)
+}
+
+fn unique_beside(dest: &Path, is_dir: bool) -> PathBuf {
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return dest.to_path_buf();
+    };
+    unique_path(dir, name, !is_dir, occupied)
 }
 
 pub fn transfer(op: Op, sources: &[PathBuf], target: &Path, sink: &dyn Sink, cancel: &AtomicBool) -> Report {
