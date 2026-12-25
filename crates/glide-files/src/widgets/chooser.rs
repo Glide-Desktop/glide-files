@@ -172,10 +172,11 @@ fn footer<'a>(app: &'a App, chooser: &'a State) -> Option<Element<'a, Message>> 
 pub fn base(app: &App) -> Option<Element<'_, Message>> {
     let chooser = app.chooser.as_ref()?;
     let t = &app.theme;
-    let content: Element<'_, Message> = match preview(app) {
-        Some(preview) => row![super::content::view(app), vertical_separator(t), preview].into(),
-        None => super::content::view(app),
-    };
+    // The list stays the first child of a row with or without the preview: moved, it would forget its scroll offset.
+    let mut content = row![super::content::view(app)];
+    if let Some(preview) = preview(app) {
+        content = content.push(vertical_separator(t)).push(preview);
+    }
     let mut listing = column![content].width(Fill).height(Fill);
     if let Some(footer) = footer(app, chooser) {
         listing = listing.push(divider(t)).push(footer);

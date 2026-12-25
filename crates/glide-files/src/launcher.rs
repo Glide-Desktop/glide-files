@@ -3,7 +3,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 const APP_URI: &str = "application://glide-files.desktop";
 const OBJECT: &str = "/org/glide/Files/LauncherEntry";
@@ -26,7 +26,7 @@ fn reporter() -> &'static Reporter {
     REPORTER.get_or_init(|| {
         let (updates, inbox) = channel::<Update>();
         let _ = std::thread::Builder::new().name(String::from("glide-files-launcher")).spawn(move || {
-            let Ok(connection) = zbus::blocking::Connection::session() else {
+            let Ok(connection) = glide_bus::Connection::session() else {
                 return;
             };
             while let Ok(first) = inbox.recv() {
@@ -37,9 +37,9 @@ fn reporter() -> &'static Reporter {
                     Update::Flush(_) => None,
                 });
                 if let Some(progress) = latest {
-                    let mut props: HashMap<&str, Value<'_>> = HashMap::new();
-                    props.insert("progress-visible", Value::from(progress.is_some()));
-                    props.insert("progress", Value::from(f64::from(progress.unwrap_or(0)) / 1000.0));
+                    let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
+                    props.insert("progress-visible", Variant::from(progress.is_some()));
+                    props.insert("progress", Variant::from(f64::from(progress.unwrap_or(0)) / 1000.0));
                     let _ = connection.emit_signal(None::<&str>, OBJECT, INTERFACE, "Update", &(APP_URI, props));
                 }
                 for update in pending {

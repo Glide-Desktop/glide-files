@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use glide_files::fs::volumes::{Attempt, Interfaces, Objects, Properties};
 use glide_files::fs::{DiskError, MountMode, mount_attempts, volumes_from};
 use glide_files::i18n::{self, Lang};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const DRIVE_PATH: &str = "/org/freedesktop/UDisks2/drives/Kingston_DataTraveler";
 
-fn owned(value: Value<'_>) -> OwnedValue {
-    OwnedValue::try_from(value).expect("owned value")
+fn owned(value: Variant<'_>) -> OwnedVariant {
+    OwnedVariant::try_from(value).expect("owned value")
 }
 
 fn bytes(text: &str) -> Vec<u8> {
@@ -24,19 +24,19 @@ fn object(path: &str) -> OwnedObjectPath {
 
 fn block(device: &str, label: &str, fs_type: &str, drive: &str) -> Properties {
     HashMap::from([
-        (String::from("Device"), owned(Value::from(bytes(device)))),
-        (String::from("IdLabel"), owned(Value::from(label))),
-        (String::from("IdType"), owned(Value::from(fs_type))),
-        (String::from("Size"), owned(Value::from(31_457_280_000_u64))),
-        (String::from("HintIgnore"), owned(Value::from(false))),
-        (String::from("HintSystem"), owned(Value::from(false))),
-        (String::from("Drive"), owned(Value::from(ObjectPath::try_from(drive).expect("drive")))),
+        (String::from("Device"), owned(Variant::from(bytes(device)))),
+        (String::from("IdLabel"), owned(Variant::from(label))),
+        (String::from("IdType"), owned(Variant::from(fs_type))),
+        (String::from("Size"), owned(Variant::from(31_457_280_000_u64))),
+        (String::from("HintIgnore"), owned(Variant::from(false))),
+        (String::from("HintSystem"), owned(Variant::from(false))),
+        (String::from("Drive"), owned(Variant::from(ObjectPath::try_from(drive).expect("drive")))),
     ])
 }
 
 fn filesystem(mounts: &[&str]) -> Properties {
     let points: Vec<Vec<u8>> = mounts.iter().map(|mount| bytes(mount)).collect();
-    HashMap::from([(String::from("MountPoints"), owned(Value::from(points)))])
+    HashMap::from([(String::from("MountPoints"), owned(Variant::from(points)))])
 }
 
 fn partition(block: Properties, filesystem: Option<Properties>) -> Interfaces {
@@ -51,16 +51,16 @@ fn usb_drive() -> Interfaces {
     HashMap::from([(
         String::from("org.freedesktop.UDisks2.Drive"),
         HashMap::from([
-            (String::from("Removable"), owned(Value::from(true))),
-            (String::from("CanPowerOff"), owned(Value::from(true))),
-            (String::from("Ejectable"), owned(Value::from(false))),
+            (String::from("Removable"), owned(Variant::from(true))),
+            (String::from("CanPowerOff"), owned(Variant::from(true))),
+            (String::from("Ejectable"), owned(Variant::from(false))),
         ]),
     )])
 }
 
 fn objects() -> Objects {
     let mut system = block("/dev/nvme0n1p2", "", "ext4", "/");
-    system.insert(String::from("HintSystem"), owned(Value::from(true)));
+    system.insert(String::from("HintSystem"), owned(Variant::from(true)));
     HashMap::from([
         (object(DRIVE_PATH), usb_drive()),
         (
@@ -138,7 +138,7 @@ fn udisks_errors_are_classified() {
 fn encrypted(cleartext: &str) -> Properties {
     HashMap::from([(
         String::from("CleartextDevice"),
-        owned(Value::from(ObjectPath::try_from(cleartext).expect("path"))),
+        owned(Variant::from(ObjectPath::try_from(cleartext).expect("path"))),
     )])
 }
 
@@ -147,7 +147,7 @@ fn a_locked_luks_drive_is_listed_and_its_unlocked_filesystem_inherits_the_drive(
     const LUKS: &str = "/org/freedesktop/UDisks2/block_devices/sdb1";
     const CLEAR: &str = "/org/freedesktop/UDisks2/block_devices/dm_2d0";
     let mut locked_block = block("/dev/sdb1", "Vault", "crypto_LUKS", DRIVE_PATH);
-    locked_block.insert(String::from("Size"), owned(Value::from(1_000_u64)));
+    locked_block.insert(String::from("Size"), owned(Variant::from(1_000_u64)));
     let mut locked = partition(locked_block.clone(), None);
     locked.insert(String::from("org.freedesktop.UDisks2.Encrypted"), encrypted("/"));
     let objects: Objects = HashMap::from([(object(LUKS), locked), (object(DRIVE_PATH), usb_drive())]);
@@ -160,7 +160,7 @@ fn a_locked_luks_drive_is_listed_and_its_unlocked_filesystem_inherits_the_drive(
     open.insert(String::from("org.freedesktop.UDisks2.Encrypted"), encrypted(CLEAR));
     let mut clear_block = block("/dev/dm-0", "", "ext4", "/");
     clear_block
-        .insert(String::from("CryptoBackingDevice"), owned(Value::from(ObjectPath::try_from(LUKS).expect("path"))));
+        .insert(String::from("CryptoBackingDevice"), owned(Variant::from(ObjectPath::try_from(LUKS).expect("path"))));
     let objects: Objects = HashMap::from([
         (object(LUKS), open),
         (object(CLEAR), partition(clear_block, Some(filesystem(&["/run/media/me/Vault"])))),
@@ -180,12 +180,12 @@ fn a_locked_luks_drive_is_listed_and_its_unlocked_filesystem_inherits_the_drive(
 fn internal_partitions_are_offered_unless_the_system_uses_them() {
     let internal = |device: &str, label: &str, fs_type: &str, mounts: &[&str], kind: Option<&str>| {
         let mut properties = block(device, label, fs_type, "/");
-        properties.insert(String::from("HintSystem"), owned(Value::from(true)));
+        properties.insert(String::from("HintSystem"), owned(Variant::from(true)));
         let mut interfaces = partition(properties, Some(filesystem(mounts)));
         if let Some(kind) = kind {
             interfaces.insert(
                 String::from("org.freedesktop.UDisks2.Partition"),
-                HashMap::from([(String::from("Type"), owned(Value::from(kind)))]),
+                HashMap::from([(String::from("Type"), owned(Variant::from(kind)))]),
             );
         }
         interfaces

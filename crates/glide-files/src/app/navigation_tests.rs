@@ -241,3 +241,40 @@ fn a_failed_navigation_still_runs_its_deferred_refresh() {
     assert!(app.notice.is_some());
     assert!(task.units() > 0);
 }
+
+#[test]
+fn picking_a_file_in_a_dialog_keeps_the_list_scrolled_where_it_was() {
+    use iced::Element;
+    use iced::advanced::widget::tree::{State, Tag, Tree};
+
+    fn scrollables(tree: &Tree, tag: Tag, found: &mut Vec<*const ()>) {
+        if tree.tag == tag
+            && let State::Some(state) = &tree.state
+        {
+            found.push(std::ptr::from_ref(state.as_ref()).cast());
+        }
+        for child in &tree.children {
+            scrollables(child, tag, found);
+        }
+    }
+
+    let (mut app, _) = App::new();
+    app.chooser = Some(crate::chooser::State::new(crate::chooser::Request::default()));
+    let _ = app.open_as_dialog();
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    app.entries = vec![FileEntry::from_path(file.clone()).expect("this crate's manifest")];
+    let plain: Element<'_, Message> = iced::widget::scrollable(iced::widget::text("")).into();
+    let tag = Tree::new(&plain).tag;
+
+    let mut tree = Tree::new(crate::widgets::chooser::base(&app).expect("a dialog"));
+    let mut before = Vec::new();
+    scrollables(&tree, tag, &mut before);
+    assert!(!before.is_empty(), "the file list scrolls");
+
+    app.select_only(file);
+    assert!(crate::widgets::chooser::preview(&app).is_some(), "the picked file is previewed");
+    tree.diff(crate::widgets::chooser::base(&app).expect("a dialog"));
+    let mut after = Vec::new();
+    scrollables(&tree, tag, &mut after);
+    assert_eq!(before, after, "the scroll state is kept, not made anew at the top");
+}

@@ -45,7 +45,7 @@ fn rasterize(art: &Path, size: u32) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(size, size)?;
     if art.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
         let data = std::fs::read(art).ok()?;
-        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+        let tree = usvg::Tree::from_data(&data, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         let natural = tree.size();
         let scale = (size as f32 / natural.width()).min(size as f32 / natural.height());
         let (dx, dy) = ((size as f32 - natural.width() * scale) / 2.0, (size as f32 - natural.height() * scale) / 2.0);

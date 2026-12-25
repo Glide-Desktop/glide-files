@@ -138,12 +138,31 @@ pub(crate) fn move_path(source: &Path, dest: &Path) -> io::Result<()> {
     match rename_noreplace(source, dest) {
         Err(err) if err.kind() == ErrorKind::CrossesDevices => {
             super::jobs::copy_exact(source, dest)?;
-            remove_recursive(source).inspect_err(|_| {
-                let _ = remove_recursive(dest);
-            })
+            finish_move(source, dest)
         }
         result => result,
     }
+}
+
+fn finish_move(source: &Path, dest: &Path) -> io::Result<()> {
+    if let Err(err) = sync_volume(dest) {
+        let _ = remove_recursive(dest);
+        return Err(err);
+    }
+    let folder = std::fs::symlink_metadata(source)?.is_dir();
+    remove_recursive(source).inspect_err(|_| {
+        // A folder may be half gone by now, and then the copy is the only complete one.
+        if !folder && occupied(source) {
+            let _ = remove_recursive(dest);
+        }
+    })
+}
+
+fn sync_volume(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(path.parent().unwrap_or(path))?;
+    // SAFETY: the descriptor belongs to `dir`, which outlives the call.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn remove_recursive(path: &Path) -> io::Result<()> {
@@ -304,6 +323,36 @@ pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_half_removed_folder_keeps_its_finished_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("glide-half-move-{}", std::process::id()));
+        let (parent, dest) = (root.join("locked"), root.join("copy"));
+        let source = parent.join("album");
+        std::fs::create_dir_all(&source).expect("source");
+        std::fs::create_dir_all(&dest).expect("copy");
+        std::fs::write(source.join("a"), b"1").expect("file");
+        std::fs::write(dest.join("a"), b"1").expect("file");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        assert!(finish_move(&source, &dest).is_err(), "the folder itself cannot be removed");
+        assert!(!source.join("a").exists() && dest.join("a").exists());
+
+        let file = parent.join("note");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        std::fs::write(&file, b"1").expect("file");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).expect("lock");
+        let copy = root.join("note");
+        std::fs::write(&copy, b"1").expect("file");
+        assert!(finish_move(&file, &copy).is_err());
+        assert!(file.exists() && !copy.exists(), "an untouched file leaves no second copy");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_mount_point_root_is_never_cleared() {

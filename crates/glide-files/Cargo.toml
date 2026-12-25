@@ -29,6 +29,7 @@ iced = { version = "0.14.0", default-features = false, features = [
     "web-colors",
     "advanced",
 ] }
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-sdk.workspace = true
 glide-app.workspace = true
@@ -37,7 +38,7 @@ toml.workspace = true
 libc = "0.2"
 zbus.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-resvg = { version = "0.48.1", default-features = false }
+resvg = { version = "0.51", default-features = false }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

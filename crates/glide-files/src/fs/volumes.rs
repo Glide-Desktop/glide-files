@@ -4,8 +4,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use zbus::blocking::Connection;
-use zbus::zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Value};
+use glide_bus::Connection;
+use zbus::wire::DynamicDeserialize;
+use zbus::{DynamicType, OwnedObjectPath, OwnedVariant, Variant};
 
 use super::entry::format_bytes;
 use crate::i18n::{Key, Lang};
@@ -30,7 +31,7 @@ const FIRMWARE_PARTITIONS: [&str; 5] = [
     "0xef",
 ];
 
-pub type Properties = HashMap<String, OwnedValue>;
+pub type Properties = HashMap<String, OwnedVariant>;
 pub type Interfaces = HashMap<String, Properties>;
 pub type Objects = HashMap<OwnedObjectPath, Interfaces>;
 
@@ -145,7 +146,7 @@ impl From<zbus::Error> for DiskError {
     }
 }
 
-fn get<'a>(properties: &'a Properties, key: &str) -> Option<&'a OwnedValue> {
+fn get<'a>(properties: &'a Properties, key: &str) -> Option<&'a OwnedVariant> {
     properties.get(key)
 }
 
@@ -189,7 +190,7 @@ fn mount_points(properties: &Properties) -> Vec<PathBuf> {
 fn object_path(properties: &Properties, key: &str) -> Option<String> {
     let value = get(properties, key)?;
     let path = match &**value {
-        Value::ObjectPath(path) => path.as_str().to_string(),
+        Variant::ObjectPath(path) => path.as_str().to_string(),
         _ => return None,
     };
     (path != "/").then_some(path)
@@ -256,15 +257,18 @@ pub fn volumes_from(objects: &Objects) -> Vec<Volume> {
     volumes
 }
 
-fn options(pairs: &[(&'static str, &'static str)]) -> HashMap<&'static str, Value<'static>> {
-    pairs.iter().map(|&(key, value)| (key, Value::from(value))).collect()
+fn options(pairs: &[(&'static str, &'static str)]) -> HashMap<&'static str, Variant<'static>> {
+    pairs.iter().map(|&(key, value)| (key, Variant::from(value))).collect()
 }
 
 fn listen(sender: &iced::futures::channel::mpsc::UnboundedSender<()>) -> zbus::Result<()> {
     let connection = Connection::system()?;
-    let rule =
-        zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(SERVICE)?.path_namespace(ROOT)?.build();
-    let signals = zbus::blocking::MessageIterator::for_match_rule(rule, &connection, Some(64))?;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SERVICE)
+        .path_namespace(ROOT)
+        .build()?;
+    let signals = glide_bus::MessageIterator::for_match_rule(rule, &connection, Some(64))?;
     if sender.unbounded_send(()).is_err() {
         return Ok(());
     }

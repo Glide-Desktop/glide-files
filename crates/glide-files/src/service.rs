@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use glide_bus::Connection;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use zbus::blocking::Connection;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use crate::fs::path_from_arg;
@@ -220,15 +220,15 @@ pub fn claim() -> Claim {
     let folders = Folders { requests: sender.clone(), cache: Index::default(), refreshing: std::sync::Arc::default() };
     let (index, indexing) = (folders.cache.clone(), folders.refreshing.clone());
     let menu = quicklist(sender.clone());
-    let built = zbus::blocking::connection::Builder::session()
+    let built = glide_bus::connection::Builder::session()
         .and_then(|builder| builder.serve_at(OBJECT, FileManager { requests: sender }))
         .and_then(|builder| builder.serve_at(SEARCH_PATH, glide_app::search_provider::Provider::new(folders)))
         .and_then(|builder| builder.serve_at(glide_app::quicklist::PATH, menu))
-        .and_then(zbus::blocking::connection::Builder::build);
+        .and_then(glide_bus::connection::Builder::build);
     let Ok(connection) = built else {
         return Claim::Unavailable;
     };
-    let flags = RequestNameFlags::DoNotQueue.into();
+    let flags = RequestNameFlags::DO_NOT_QUEUE;
     match connection.request_name_with_flags(OWN_NAME, flags) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
         Ok(_) | Err(zbus::Error::NameTaken) => return Claim::Taken,

@@ -143,7 +143,10 @@ impl Trash {
             return Err(err);
         }
         if let Err(err) = move_path(target, &dest) {
-            let _ = std::fs::remove_file(&info);
+            // Without its record a copy that stayed in the trash could not be restored.
+            if !occupied(&dest) {
+                let _ = std::fs::remove_file(&info);
+            }
             return Err(err);
         }
         Ok(dest)
