@@ -54,9 +54,12 @@ impl App {
         self.surface_question();
         self.sync_motion(Instant::now());
         if let Some(link) = &self.dnd {
-            link.set_accepting(!self.in_trash() && self.chooser.is_none());
+            link.set_accepting(!self.in_trash() && self.chooser.is_none() && !self.drop_refused);
         }
-        task
+        match self.request_thumbs() {
+            Some(thumbs) => Task::batch([task, thumbs]),
+            None => task,
+        }
     }
 
     #[allow(clippy::too_many_lines)] // One arm per message; each arm delegates to a helper
@@ -95,7 +98,8 @@ impl App {
                 return self.jump(self.history_index + 1);
             }
             Message::Up => return self.go_up(),
-            Message::Reload | Message::DirChanged => return self.reload(),
+            Message::Reload => return self.reload(),
+            Message::DirChanged => return self.dir_changed(),
             Message::ReloadExtensions => return self.load_extensions(),
             Message::Listed(listed) => return self.arrive(*listed),
             Message::Pressed(path) => return self.press(path),
@@ -211,7 +215,7 @@ impl App {
             Message::SearchResults(generation, found)
                 if generation == self.search_generation.load(Ordering::Relaxed) =>
             {
-                self.search_found(found);
+                return self.search_found(found);
             }
             Message::EditPath => return self.edit_path(),
             Message::PathChanged(text) => self.path_edit = Some(text),

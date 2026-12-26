@@ -1,3 +1,4 @@
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -5,6 +6,7 @@ use iced::Task;
 
 use super::{App, Hover, Message, Outcome, blocking, file_name, run};
 use crate::dnd;
+use crate::fs::operations::{move_path, occupied};
 use crate::fs::rename;
 use crate::fs::rename_item;
 use crate::i18n;
@@ -71,7 +73,7 @@ impl App {
         let here: Vec<PathBuf> =
             outcome.select.into_iter().filter(|path| path.parent() == Some(self.current.as_path())).collect();
         if let Some(last) = here.last().cloned() {
-            self.selection = here.into_iter().collect();
+            *self.selection = here.into_iter().collect();
             self.place_cursor(last);
         }
         if let Some(text) = outcome.text {
@@ -104,18 +106,12 @@ impl App {
             Undo::Restore(paths) => self.restore(paths),
             Undo::TrashCopies(paths) => self.trash_paths(paths),
             Undo::MoveBack(pairs) => run(move || {
-                let error = pairs.iter().find_map(|(original, now)| {
-                    if crate::fs::operations::occupied(original) {
-                        Some(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "name taken"))
-                    } else {
-                        original
-                            .parent()
-                            .map_or(Ok(()), std::fs::create_dir_all)
-                            .and_then(|()| crate::fs::operations::move_path(now, original))
-                            .err()
-                    }
-                });
-                Outcome { text: error.map(|err| i18n::io_error(&err, lang)), ..Outcome::default() }
+                let (left, error) = move_back(pairs);
+                Outcome {
+                    text: error.map(|err| i18n::io_error(&err, lang)),
+                    undo: (!left.is_empty()).then_some(Undo::MoveBack(left)),
+                    ..Outcome::default()
+                }
             }),
             Undo::RenameMany(pairs) => run(move || {
                 let back: Vec<(PathBuf, PathBuf)> = pairs.into_iter().map(|(original, now)| (now, original)).collect();
@@ -137,6 +133,55 @@ impl App {
     }
 }
 
+fn move_back(pairs: Vec<(PathBuf, PathBuf)>) -> (Vec<(PathBuf, PathBuf)>, Option<io::Error>) {
+    let mut left = Vec::new();
+    let mut error = None;
+    for (original, now) in pairs {
+        let moved = if occupied(&original) {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "name taken"))
+        } else {
+            original.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| move_path(&now, &original))
+        };
+        if let Err(err) = moved {
+            error.get_or_insert(err);
+            if occupied(&now) {
+                left.push((original, now));
+            }
+        }
+    }
+    (left, error)
+}
+
 fn expire(id: u64) -> Task<Message> {
     Task::perform(blocking(|| std::thread::sleep(NOTICE_TIMEOUT)), move |_| Message::NoticeExpired(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undoing_a_move_returns_every_file_it_can_and_keeps_the_rest_for_another_try() {
+        let root = std::env::temp_dir().join(format!("glide-move-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("from")).expect("from");
+        std::fs::create_dir_all(root.join("to")).expect("to");
+        let pair = |name: &str| (root.join("from").join(name), root.join("to").join(name));
+        for name in ["a", "b", "c"] {
+            std::fs::write(pair(name).1, name).expect("moved file");
+        }
+        std::fs::write(pair("b").0, "newer").expect("a new file under the old name");
+        let (left, error) = move_back(vec![pair("a"), pair("b"), pair("gone"), pair("c")]);
+        assert_eq!(left, vec![pair("b")], "a file that is no longer there cannot be tried again");
+        assert_eq!(error.map(|err| err.kind()), Some(io::ErrorKind::AlreadyExists), "the first error is told");
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!((read(pair("a").0), read(pair("c").0)), (String::from("a"), String::from("c")));
+        assert_eq!((read(pair("b").0), read(pair("b").1)), (String::from("newer"), String::from("b")));
+
+        std::fs::remove_file(pair("b").0).expect("out of the way");
+        let (left, error) = move_back(left);
+        assert!(left.is_empty() && error.is_none());
+        assert_eq!(read(pair("b").0), "b");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

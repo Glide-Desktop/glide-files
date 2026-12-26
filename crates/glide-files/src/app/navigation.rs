@@ -9,10 +9,13 @@ use iced::widget::operation;
 
 use super::opening::new_window;
 use super::{App, Field, Message, PATH_ID, blocking, file_name};
-use crate::fs::{FileEntry, Trash, home_dir, path_from_arg, query_disk_space, read_directory, sort_entries};
+use crate::fs::{
+    FileEntry, SortConfig, Trash, home_dir, path_from_arg, query_disk_space, read_directory, sort_entries,
+};
 use crate::i18n::{self, Key};
 
 pub(super) const PRISTINE: Duration = Duration::from_secs(5);
+const REFRESH_REST: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Arrival {
@@ -28,6 +31,7 @@ pub struct Listed {
     pub(super) revision: u64,
     pub(super) path: PathBuf,
     pub(super) arrival: Arrival,
+    pub(super) sort: SortConfig,
     pub(super) select: Option<PathBuf>,
     pub(super) result: Result<(Vec<FileEntry>, Option<u64>), String>,
 }
@@ -103,13 +107,21 @@ impl App {
     }
 
     pub(super) fn list(&mut self, path: PathBuf, arrival: Arrival, select: Option<PathBuf>) -> Task<Message> {
+        self.list_after(Duration::ZERO, path, arrival, select)
+    }
+
+    fn list_after(
+        &mut self, rest: Duration, path: PathBuf, arrival: Arrival, select: Option<PathBuf>,
+    ) -> Task<Message> {
+        if arrival == Arrival::Refresh && self.navigating {
+            self.refresh_pending = true;
+            return Task::none();
+        }
+        self.refresh_pending = false;
+        self.refreshing = arrival == Arrival::Refresh;
         if arrival != Arrival::Refresh {
             self.nav_generation += 1;
             self.navigating = true;
-            self.refresh_pending = false;
-        } else if self.navigating {
-            self.refresh_pending = true;
-            return Task::none();
         }
         self.listing_revision += 1;
         let generation = self.nav_generation;
@@ -119,8 +131,12 @@ impl App {
         let merged = (path == self.trash.files()).then(|| (self.trash.clone(), self.mounts()));
         Task::perform(
             blocking(move || {
+                std::thread::sleep(rest);
                 let elsewhere: Vec<PathBuf> = merged
-                    .map(|(trash, mounts)| trash.on_volumes(&mounts).iter().map(Trash::files).collect())
+                    .map(|(trash, mounts)| {
+                        let _ = trash.ensure();
+                        trash.elsewhere(&mounts).iter().map(Trash::files).collect()
+                    })
                     .unwrap_or_default();
                 read_directory(&dir, hidden, sort)
                     .map(|mut entries| {
@@ -140,6 +156,7 @@ impl App {
                     revision,
                     path,
                     arrival,
+                    sort,
                     select,
                     result: result.unwrap_or_else(|| Err(String::new())),
                 }))
@@ -152,20 +169,21 @@ impl App {
             return Task::none();
         }
         let refresh = listed.arrival == Arrival::Refresh;
-        if refresh
-            && (listed.revision != self.listing_revision
-                || self.navigating
-                || listed.path != self.current
-                || self.is_searching())
-        {
-            return Task::none();
-        }
-        if !refresh {
+        if refresh {
+            if listed.revision != self.listing_revision {
+                return Task::none();
+            }
+            self.refreshing = false;
+            if self.navigating || listed.path != self.current || self.is_searching() {
+                return Task::none();
+            }
+        } else {
             self.navigating = false;
         }
-        let (entries, free) = match listed.result {
+        let rest = if refresh { REFRESH_REST } else { Duration::ZERO };
+        let (mut entries, free) = match listed.result {
             Ok(found) => found,
-            Err(_) if refresh => return Task::none(),
+            Err(_) if refresh => return self.catch_up(rest),
             Err(text) => {
                 if let Arrival::Jump(index) = listed.arrival {
                     self.history.remove(index);
@@ -173,10 +191,13 @@ impl App {
                         self.history_index = self.history_index.saturating_sub(1);
                     }
                 }
-                let refresh = if std::mem::take(&mut self.refresh_pending) { self.reload() } else { Task::none() };
+                let refresh = self.catch_up(rest);
                 return Task::batch([self.notify(text, None), refresh]);
             }
         };
+        if listed.sort != self.sort {
+            sort_entries(&mut entries, self.sort);
+        }
         if refresh {
             let listed: HashSet<&Path> = entries.iter().map(|entry| entry.path.as_path()).collect();
             self.selection.retain(|selected| listed.contains(selected.as_path()));
@@ -193,7 +214,7 @@ impl App {
             Arrival::Jump(index) => self.history_index = index,
             Arrival::Initial | Arrival::Refresh => {}
         }
-        self.entries = entries;
+        *self.entries = entries;
         self.filter_for_chooser();
         self.free_bytes = free;
         self.forget_vanished();
@@ -203,8 +224,7 @@ impl App {
             self.thumbs_asked.clear();
             self.thumb_generation.fetch_add(1, Ordering::Relaxed);
         }
-        let thumbs = self.request_thumbs();
-        let refresh = if std::mem::take(&mut self.refresh_pending) { self.reload() } else { Task::none() };
+        let refresh = self.catch_up(rest);
         match listed.select.filter(|path| self.index_of(path).is_some()) {
             Some(path) => {
                 self.select_only(path);
@@ -213,9 +233,9 @@ impl App {
                     .filter(|extra| self.index_of(extra).is_some())
                     .collect();
                 self.selection.extend(more);
-                Task::batch([thumbs, self.reveal_cursor(), refresh])
+                Task::batch([self.reveal_cursor(), refresh])
             }
-            None => Task::batch([thumbs, refresh]),
+            None => refresh,
         }
     }
 
@@ -240,7 +260,26 @@ impl App {
         dirs
     }
 
+    pub(super) fn dir_changed(&mut self) -> Task<Message> {
+        if let Some(waiting) = self.search_waits() {
+            return waiting;
+        }
+        if self.refreshing {
+            self.refresh_pending = true;
+            return Task::none();
+        }
+        self.reload()
+    }
+
+    fn catch_up(&mut self, rest: Duration) -> Task<Message> {
+        if std::mem::take(&mut self.refresh_pending) { self.reload_after(rest) } else { Task::none() }
+    }
+
     pub(super) fn reload(&mut self) -> Task<Message> {
+        self.reload_after(Duration::ZERO)
+    }
+
+    fn reload_after(&mut self, rest: Duration) -> Task<Message> {
         let survey = self.start_survey();
         if let Some(search) = &self.search
             && !search.query.trim().is_empty()
@@ -248,7 +287,7 @@ impl App {
             let query = search.query.clone();
             return Task::batch([survey, self.set_query(query)]);
         }
-        Task::batch([survey, self.list(self.current.clone(), Arrival::Refresh, None)])
+        Task::batch([survey, self.list_after(rest, self.current.clone(), Arrival::Refresh, None)])
     }
 
     pub(super) fn show(&mut self, path: PathBuf) -> Task<Message> {
@@ -270,7 +309,7 @@ impl App {
     }
 
     fn navigate_select(&mut self, path: PathBuf, select: Option<PathBuf>) -> Task<Message> {
-        if !path.is_dir() {
+        if path != self.trash.files() && !path.is_dir() {
             if self.chooser.is_some() {
                 return self.chooser_pick(path);
             }

@@ -145,11 +145,10 @@ impl App {
         if self.in_conflict() {
             return Task::none();
         }
-        if let Some(Modal { dialog: Dialog::OpenWith { targets, chosen, .. }, input, .. }) = &self.modal {
-            let (matching, others) = self.open_with_apps(targets, input);
-            if !matching.into_iter().chain(others).any(|app| &app.id == chosen) {
-                return Task::none();
-            }
+        if let Some(Modal { dialog: Dialog::OpenWith { chosen, .. }, .. }) = &self.modal
+            && !self.open_with.iter().any(|app| &app.id == chosen)
+        {
+            return Task::none();
         }
         let Some(modal) = self.modal.take() else {
             return Task::none();

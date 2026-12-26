@@ -133,7 +133,7 @@ impl App {
         let marks: Vec<PathBuf> = self.bookmarks.iter().map(|mark| mark.path.clone()).collect();
         let done = Arc::clone(&self.surveying);
         let look = move || {
-            let mut found = survey(&trash, &mounts, current);
+            let mut found = survey(&trash, &trash.elsewhere(&mounts), &mounts, current);
             found.gone = marks.into_iter().filter(|mark| !mark.is_dir()).collect();
             found
         };
@@ -266,8 +266,7 @@ impl App {
 }
 
 #[must_use]
-pub fn survey(trash: &Trash, mounts: &[PathBuf], current: PathBuf) -> Survey {
-    let elsewhere = trash.on_volumes(mounts);
+pub fn survey(trash: &Trash, elsewhere: &[Trash], mounts: &[PathBuf], current: PathBuf) -> Survey {
     let fallback = (!current.is_dir())
         .then(|| current.ancestors().find(|dir| dir.is_dir()).map_or_else(|| PathBuf::from("/"), Path::to_path_buf));
     let usage = std::iter::once(PathBuf::from("/"))

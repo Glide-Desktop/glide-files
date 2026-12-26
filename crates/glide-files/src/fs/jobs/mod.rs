@@ -10,6 +10,7 @@ pub(crate) use devices::mount_point;
 pub use devices::{PER_DEVICE, admits, devices, on_disks};
 pub use progress::{Meter, Progress};
 pub(crate) use tree::tree_size_until;
+pub(super) use worker::REPORT_EVERY;
 pub use worker::{copy_exact, delete, each, transfer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

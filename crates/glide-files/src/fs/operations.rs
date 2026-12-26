@@ -159,10 +159,36 @@ fn finish_move(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn sync_volume(path: &Path) -> io::Result<()> {
+    flush_volume(&std::fs::File::open(path.parent().unwrap_or(path))?)
+}
+
+pub(crate) fn flush_volume(volume: &std::fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let dir = std::fs::File::open(path.parent().unwrap_or(path))?;
-    // SAFETY: the descriptor belongs to `dir`, which outlives the call.
-    if unsafe { libc::syncfs(dir.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    // SAFETY: the descriptor belongs to `volume`, which outlives the call.
+    if unsafe { libc::syncfs(volume.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+pub(crate) fn flushable_volume(path: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    const EXFAT: libc::c_long = 0x2011_BAB0;
+    let volume = std::fs::File::open(path.parent()?).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor belongs to `volume` and `stat` is writable storage for one `statfs`.
+    if unsafe { libc::fstatfs(volume.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstatfs` returned 0, so it initialised `stat`.
+    let kind = unsafe { stat.assume_init() }.f_type;
+    let flushed_whole = [
+        libc::EXT4_SUPER_MAGIC,
+        libc::BTRFS_SUPER_MAGIC,
+        libc::XFS_SUPER_MAGIC,
+        libc::F2FS_SUPER_MAGIC,
+        libc::MSDOS_SUPER_MAGIC,
+        libc::TMPFS_MAGIC,
+        EXFAT,
+    ];
+    flushed_whole.contains(&kind).then_some(volume)
 }
 
 pub fn remove_recursive(path: &Path) -> io::Result<()> {
@@ -323,6 +349,14 @@ pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_local_volumes_are_flushed_as_a_whole() {
+        assert!(flushable_volume(Path::new("/proc/file")).is_none(), "others keep the flush after every file");
+        if let Some(volume) = flushable_volume(Path::new("/dev/shm/file")) {
+            flush_volume(&volume).expect("flush");
+        }
+    }
 
     #[test]
     fn a_half_removed_folder_keeps_its_finished_copy() {

@@ -9,7 +9,7 @@ use super::{App, Dialog, Message, Modal, Outcome, blocking, file_name, run};
 use crate::fs::archive;
 use crate::fs::jobs::Op;
 use crate::fs::run::{self, Runnable};
-use crate::fs::{Extensions, Offer, Run, Target, open_in_terminal, open_with_default};
+use crate::fs::{DesktopApp, Extensions, Offer, Run, Target, open_in_terminal, open_with_default};
 use crate::i18n::{self, Key, Lang};
 
 const OPEN_LIMIT: usize = 20;
@@ -18,25 +18,31 @@ pub(super) const SNIFF_LIMIT: usize = 16;
 
 impl App {
     pub(super) fn keep_app_listed(&mut self, query: &str) {
-        let Some(Modal { dialog: Dialog::OpenWith { targets, chosen, .. }, .. }) = &self.modal else {
-            return;
-        };
-        let (matching, others) = self.open_with_apps(targets, query);
-        if matching.iter().chain(&others).any(|app| &app.id == chosen) {
-            return;
+        self.list_apps(query);
+        if let Some(Modal { dialog: Dialog::OpenWith { chosen, .. }, .. }) = &mut self.modal
+            && !self.open_with.iter().any(|app| &app.id == chosen)
+        {
+            *chosen = self.open_with.first().map_or_else(String::new, |app| app.id.clone());
         }
-        let first = matching.first().or_else(|| others.first()).map_or_else(String::new, |app| app.id.clone());
-        if let Some(Modal { dialog: Dialog::OpenWith { chosen, .. }, .. }) = &mut self.modal {
-            *chosen = first;
+    }
+
+    fn list_apps(&mut self, query: &str) {
+        if let Some(Modal { dialog: Dialog::OpenWith { targets, .. }, .. }) = &self.modal {
+            self.open_with = self.open_with_apps(targets, query);
         }
     }
 
     pub(super) fn extensions_loaded(&mut self, extensions: Arc<Extensions>) -> Task<Message> {
         self.extensions = extensions;
-        if self.chooser.as_ref().is_some_and(|chooser| chooser.active_filter().is_some()) {
-            return Task::batch([self.reload(), self.request_thumbs()]);
+        self.thumbs.retain(|_, made| made.is_some());
+        self.thumbs_for = None;
+        if let Some(query) = self.modal.as_ref().map(|modal| modal.input.clone()) {
+            self.list_apps(&query);
         }
-        self.request_thumbs()
+        if self.chooser.as_ref().is_some_and(|chooser| chooser.active_filter().is_some()) {
+            return self.reload();
+        }
+        Task::none()
     }
 
     pub(super) fn open_terminal_here(&self) -> Task<Message> {
@@ -54,8 +60,8 @@ impl App {
             return Task::none();
         }
         let mime = targets.first().map(|t| t.mime.clone()).filter(|m| targets.iter().all(|t| &t.mime == m));
-        let (matching, others) = self.open_with_apps(&targets, "");
-        let chosen = matching.first().or_else(|| others.first()).map_or_else(String::new, |app| app.id.clone());
+        self.open_with = self.open_with_apps(&targets, "");
+        let chosen = self.open_with.first().map_or_else(String::new, |app| app.id.clone());
         self.prompt(Dialog::OpenWith { targets, mime, chosen, always: false }, String::new(), None)
     }
 
@@ -204,10 +210,7 @@ impl App {
         if is_default { task.chain(Task::done(Message::ReloadExtensions)) } else { task }
     }
 
-    #[must_use]
-    pub(crate) fn open_with_apps<'a>(
-        &'a self, targets: &[Target], query: &str,
-    ) -> (Vec<&'a crate::fs::DesktopApp>, Vec<&'a crate::fs::DesktopApp>) {
+    fn open_with_apps(&self, targets: &[Target], query: &str) -> Vec<DesktopApp> {
         let matching = self.extensions.listed_apps_for(targets);
         let mut seen = HashSet::new();
         for app in &matching {
@@ -215,7 +218,7 @@ impl App {
         }
         let all = self.extensions.all_listed_apps();
         let query = query.trim().to_lowercase();
-        let filter = |app: &&crate::fs::DesktopApp| {
+        let filter = |app: &&DesktopApp| {
             if query.is_empty() {
                 true
             } else {
@@ -224,10 +227,8 @@ impl App {
                     || app.exec.to_lowercase().contains(&query)
             }
         };
-        let matching_filtered: Vec<_> = matching.into_iter().filter(filter).collect();
-        let other_filtered: Vec<_> =
-            all.into_iter().filter(|app| !seen.contains(app.exec.as_str())).filter(filter).collect();
-        (matching_filtered, other_filtered)
+        let others = all.into_iter().filter(|app| !seen.contains(app.exec.as_str()));
+        matching.into_iter().chain(others).filter(filter).cloned().collect()
     }
 
     pub(super) fn load_extensions(&mut self) -> Task<Message> {

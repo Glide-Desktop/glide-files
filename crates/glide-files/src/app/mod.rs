@@ -23,10 +23,12 @@ mod search;
 mod selection;
 mod tabs;
 mod tagging;
+mod tracked;
 mod trashing;
 mod update;
 mod viewing;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,7 @@ use iced::{Element, Point, Size, Task};
 use crate::config::{self, ListColumn, Look};
 use crate::dnd;
 use crate::fs::{
-    Disks, Extensions, FileClipboard, FileEntry, Place, Roots, SortConfig, Trash, Volume, mounted_drives,
+    DesktopApp, Disks, Extensions, FileClipboard, FileEntry, Place, Roots, SortConfig, Trash, Volume, mounted_drives,
     standard_places,
 };
 use crate::i18n::{self, Lang};
@@ -72,6 +74,8 @@ pub use search::Search;
 pub(crate) use selection::Band;
 pub use selection::{Step, matches_pattern};
 pub use tabs::Tab;
+pub use tracked::Tracked;
+pub(crate) use viewing::THUMB_MIN;
 pub use viewing::ViewMode;
 
 pub const SEARCH_ID: &str = "search";
@@ -90,17 +94,20 @@ pub struct App {
     pub current: PathBuf,
     history: Vec<PathBuf>,
     history_index: usize,
-    pub entries: Vec<FileEntry>,
-    pub selection: HashSet<PathBuf>,
+    pub entries: Tracked<Vec<FileEntry>>,
+    pub selection: Tracked<HashSet<PathBuf>>,
+    picked: RefCell<selection::Picked>,
     anchor: Option<PathBuf>,
     cursor: Option<PathBuf>,
     last_click: Option<(PathBuf, Instant)>,
     pub clipboard: Option<FileClipboard>,
+    cut: HashSet<PathBuf>,
     pub view: ViewMode,
     pub sort: SortConfig,
     pub show_hidden: bool,
     pub search: Option<Search>,
     search_generation: Arc<AtomicU64>,
+    searched_at: Option<Instant>,
     pub path_edit: Option<String>,
     pub places: Vec<Place>,
     pub bookmarks: Vec<Place>,
@@ -129,6 +136,7 @@ pub struct App {
     nav_generation: u64,
     listing_revision: u64,
     navigating: bool,
+    refreshing: bool,
     refresh_pending: bool,
     pub chooser: Option<crate::chooser::State>,
     handles: Option<dnd::Handles>,
@@ -137,12 +145,14 @@ pub struct App {
     drag_arm: Option<DragArm>,
     scroll_y: f32,
     drop_target: Option<PathBuf>,
+    drop_refused: bool,
     pub jobs: Vec<Job>,
     next_job: u64,
     quit_requested: Option<Instant>,
     last_undo: Option<Undo>,
     thumbs: HashMap<ThumbKey, Option<PathBuf>>,
     thumbs_asked: HashSet<ThumbKey>,
+    thumbs_for: Option<viewing::ThumbWindow>,
     thumb_generation: Arc<AtomicU64>,
     band: Option<Band>,
     pub drag: Option<Drag>,
@@ -172,6 +182,7 @@ pub struct App {
     submenu_generation: u64,
     pub templates: Vec<PathBuf>,
     pub phones: Vec<crate::fs::mtp::Phone>,
+    pub(crate) open_with: Vec<DesktopApp>,
     look: Look,
 }
 
@@ -202,6 +213,7 @@ impl App {
         Self::with_look(Look::load())
     }
 
+    #[allow(clippy::too_many_lines)] // One line per field; the logic is in `start`
     pub fn with_look(look: Look) -> (Self, Task<Message>) {
         let lang = i18n::lang_of(&look);
         let trash = Trash::user();
@@ -217,17 +229,20 @@ impl App {
             current: current.clone(),
             history: vec![current],
             history_index: 0,
-            entries: Vec::new(),
-            selection: HashSet::new(),
+            entries: Tracked::default(),
+            selection: Tracked::default(),
+            picked: RefCell::default(),
             anchor: None,
             cursor: None,
             last_click: None,
             clipboard: None,
+            cut: HashSet::new(),
             view: prefs.view,
             sort: prefs.sort,
             show_hidden: prefs.show_hidden,
             search: None,
             search_generation: Arc::new(AtomicU64::new(0)),
+            searched_at: None,
             path_edit: None,
             places: standard_places(lang, &trash),
             bookmarks: Vec::new(),
@@ -256,6 +271,7 @@ impl App {
             nav_generation: 0,
             listing_revision: 0,
             navigating: false,
+            refreshing: false,
             refresh_pending: false,
             chooser: crate::chooser::request().cloned().map(crate::chooser::State::new),
             handles: None,
@@ -264,12 +280,14 @@ impl App {
             drag_arm: None,
             scroll_y: 0.0,
             drop_target: None,
+            drop_refused: false,
             jobs: Vec::new(),
             next_job: 0,
             quit_requested: None,
             last_undo: None,
             thumbs: HashMap::new(),
             thumbs_asked: HashSet::new(),
+            thumbs_for: None,
             thumb_generation: Arc::new(AtomicU64::new(0)),
             band: None,
             drag: None,
@@ -299,6 +317,7 @@ impl App {
             submenu_generation: 0,
             templates: Vec::new(),
             phones: Vec::new(),
+            open_with: Vec::new(),
             look,
         };
         let started = app.start(focus);

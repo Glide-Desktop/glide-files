@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::widget::Id;
@@ -31,6 +32,12 @@ pub(crate) struct Band {
     base: HashSet<PathBuf>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Picked {
+    of: Option<(u64, u64)>,
+    rows: Arc<[usize]>,
+}
+
 impl App {
     pub(super) fn press_secondary(&mut self, path: PathBuf) {
         if !self.selection.contains(&path) {
@@ -49,7 +56,7 @@ impl App {
     }
 
     pub(super) fn select_all(&mut self) {
-        self.selection = self.entries.iter().map(|e| e.path.clone()).collect();
+        *self.selection = self.entries.iter().map(|e| e.path.clone()).collect();
         self.anchor = self.entries.first().map(|entry| entry.path.clone());
         self.cursor = self.entries.last().map(|entry| entry.path.clone());
     }
@@ -61,7 +68,7 @@ impl App {
             .filter(|entry| !self.selection.contains(&entry.path))
             .map(|entry| entry.path.clone())
             .collect();
-        self.selection = inverted;
+        *self.selection = inverted;
         let edge = |entry: &&FileEntry| self.selection.contains(&entry.path);
         self.anchor = self.entries.iter().find(edge).map(|entry| entry.path.clone());
         self.cursor = self.entries.iter().rev().find(edge).map(|entry| entry.path.clone());
@@ -69,22 +76,30 @@ impl App {
 
     #[must_use]
     pub fn selected(&self) -> Vec<PathBuf> {
-        self.entries
-            .iter()
-            .filter(|entry| self.selection.contains(&entry.path))
-            .map(|entry| entry.path.clone())
-            .collect()
+        self.selected_entries().map(|entry| entry.path.clone()).collect()
     }
 
     pub(crate) fn selected_entries(&self) -> impl Iterator<Item = &FileEntry> {
-        self.entries.iter().filter(|entry| self.selection.contains(&entry.path))
+        let picked = self.picked();
+        (0..picked.len()).map(move |at| &self.entries[picked[at]])
+    }
+
+    pub(super) fn picked(&self) -> Arc<[usize]> {
+        let now = Some((self.selection.revision(), self.entries.revision()));
+        let mut known = self.picked.borrow_mut();
+        if known.of != now {
+            let chosen = |(_, entry): &(usize, &FileEntry)| self.selection.contains(&entry.path);
+            known.rows = self.entries.iter().enumerate().filter(chosen).map(|(row, _)| row).collect();
+            known.of = now;
+        }
+        Arc::clone(&known.rows)
     }
 
     pub(super) fn primary(&self) -> Option<PathBuf> {
         self.cursor
             .clone()
             .filter(|cursor| self.selection.contains(cursor))
-            .or_else(|| self.selected().into_iter().next())
+            .or_else(|| self.selected_entries().next().map(|entry| entry.path.clone()))
     }
 
     #[must_use]
@@ -187,7 +202,7 @@ impl App {
         let path = self.entries[next].path.clone();
         match self.range_to(&path).filter(|_| extend) {
             Some(range) => {
-                self.selection = range.into_iter().collect();
+                *self.selection = range.into_iter().collect();
                 self.cursor = Some(path);
             }
             None => self.select_only(path),
@@ -235,7 +250,7 @@ impl App {
         let hits = self.metrics().entries_in(self.view, width, self.entries.len(), from, to);
         let mut selection = self.band.as_ref().map(|band| band.base.clone()).unwrap_or_default();
         selection.extend(hits.into_iter().map(|index| self.entries[index].path.clone()));
-        self.selection = selection;
+        *self.selection = selection;
     }
 
     #[must_use]
@@ -260,7 +275,7 @@ impl App {
         let (Some(first), Some(last)) = (picked.first().cloned(), picked.last().cloned()) else {
             return self.reject(modal, Key::NothingMatches.text(self.lang).to_string());
         };
-        self.selection = picked.into_iter().collect();
+        *self.selection = picked.into_iter().collect();
         self.anchor = Some(first.clone());
         self.cursor = Some(first);
         let reveal = self.reveal_cursor();

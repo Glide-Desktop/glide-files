@@ -129,3 +129,45 @@ fn a_cancelled_compression_leaves_no_partial_archive() {
     assert_eq!(names(&root), ["a.txt"]);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_compressed_archive_is_measured_by_what_was_read_of_it() {
+    #[derive(Default)]
+    struct First(std::cell::RefCell<Option<Progress>>);
+
+    impl Sink for First {
+        fn progress(&self, progress: Progress) {
+            self.0.borrow_mut().get_or_insert(progress);
+        }
+
+        fn ask(&self, _: Question) -> Answer {
+            Answer { choice: Choice::Cancel, for_all: false }
+        }
+    }
+
+    if !available() {
+        return;
+    }
+    let cancel = AtomicBool::new(false);
+    let root = scratch("measured");
+    put(&root.join("a.txt"), "a");
+    put(&root.join("b.txt"), "b");
+    let sources = [root.join("a.txt"), root.join("b.txt")];
+    for (format, by_bytes) in [(Format::TarZst, true), (Format::Zip, false)] {
+        let dest = root.join(format!("-pack{}", format.extension()));
+        assert!(compress(&sources, &dest, format, &Quiet, &cancel).failures.is_empty());
+        let out = root.join(format!("out{}", format.extension()));
+        std::fs::create_dir(&out).expect("out");
+        let sink = First::default();
+        let report = extract(std::slice::from_ref(&dest), &out, &sink, &cancel);
+        assert_eq!(report.done, [(dest.clone(), out.join("-pack"))], "{:?}", report.failures);
+        let first = sink.0.into_inner().expect("progress");
+        let len = std::fs::metadata(&dest).expect("archive").len();
+        let expected = if by_bytes { (1, len) } else { (2, 0) };
+        assert_eq!((first.total_items, first.total_bytes), expected, "{format:?}");
+    }
+    let report = extract(&[root.join("missing.tar.gz")], &root, &Quiet, &cancel);
+    assert_eq!(report.failures.len(), 1);
+    assert!(!names(&root).iter().any(|name| name.contains("extracting")), "nothing is left of a failed start");
+    let _ = std::fs::remove_dir_all(root);
+}

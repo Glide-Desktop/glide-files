@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
@@ -9,14 +10,17 @@ use iced::{Size, Task};
 
 use super::{App, Hover, Message, ThumbKey};
 use crate::config::{self, ListColumn, Look};
-use crate::fs::{FileEntry, SortConfig, mounted_drives, sort_entries, standard_places};
+use crate::fs::{FileEntry, SortConfig, mounted_drives, sort_entries, standard_places, thumbs};
 use crate::i18n;
 use crate::native_icons::{Art, IconTheme};
 use crate::theme::ThemeState;
 use crate::widgets;
-use crate::widgets::content::Metrics;
+use crate::widgets::content::{self, Metrics};
 
 const CONTENT_TOP: f32 = widgets::HEADER_HEIGHT + 1.0;
+pub(crate) const THUMB_MIN: f32 = 32.0;
+
+pub(super) type ThumbWindow = (u64, Range<usize>, Range<usize>, Option<usize>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
@@ -182,38 +186,72 @@ impl App {
         }
     }
 
-    pub(super) fn request_thumbs(&mut self) -> Task<Message> {
-        let thumbnailers = Arc::clone(&self.extensions.thumbnailers);
-        let wanted: Vec<(ThumbKey, String)> = self
-            .entries
-            .iter()
-            .filter(|entry| !entry.is_dir)
-            .map(thumb_key)
-            .filter(|key| !self.thumbs.contains_key(key) && !self.thumbs_asked.contains(key))
-            .map(|key| {
-                let mime = self.extensions.mime.of_name(&key.0, false);
-                (key, mime)
-            })
-            .filter(|(_, mime)| crate::fs::thumbs::can_thumbnail(mime, &thumbnailers))
-            .collect();
-        if wanted.is_empty() {
-            return Task::none();
+    fn thumb_rows(&self) -> (Range<usize>, Range<usize>) {
+        let metrics = self.metrics();
+        let (size, columns, pitch, padding) = match self.view {
+            ViewMode::Grid => (
+                metrics.icon,
+                metrics.columns(self.pane.width),
+                metrics.tile_h + content::ROW_GAP,
+                content::GRID_PADDING,
+            ),
+            ViewMode::List => (metrics.row_icon, 1, metrics.row, content::LIST_PADDING),
+        };
+        if size < THUMB_MIN {
+            return (0..0, 0..0);
         }
-        let modified: HashMap<PathBuf, Option<SystemTime>> = wanted.iter().map(|(key, _)| key.clone()).collect();
-        let requests = wanted
+        let (count, page) = (self.entries.len(), self.pane.height);
+        let total = count.div_ceil(columns);
+        let around = content::visible_rows(total, pitch, padding, self.scroll_y - page, 3.0 * page);
+        let first = content::visible_rows(total, pitch, padding, self.scroll_y, page).start;
+        let entry = |row: usize| (row * columns).min(count);
+        (entry(first)..entry(around.end), entry(around.start)..entry(first))
+    }
+
+    pub(super) fn request_thumbs(&mut self) -> Option<Task<Message>> {
+        let (near, above) = self.thumb_rows();
+        let first = self.picked().first().copied();
+        let window = Some((self.entries.revision(), near.clone(), above.clone(), first));
+        if self.thumbs_for == window {
+            return None;
+        }
+        self.thumbs_for = window;
+        let searching = self.is_searching();
+        let wanted: Vec<&FileEntry> = first
             .into_iter()
-            .map(|(key, mime)| {
-                let path = key.0.clone();
-                self.thumbs_asked.insert(key);
-                (path, mime)
-            })
+            .chain(near)
+            .chain(above)
+            .map(|row| &self.entries[row])
+            .filter(|entry| !entry.is_dir && (!searching || entry.path.parent() == Some(self.current.as_path())))
             .collect();
+        let paths: HashSet<&Path> = wanted.iter().map(|entry| entry.path.as_path()).collect();
+        let dropped = thumbs::withdraw(&self.thumb_generation, |path| paths.contains(path));
+        self.thumbs_asked.retain(|(path, _)| !dropped.contains(path));
+        let thumbnailers = Arc::clone(&self.extensions.thumbnailers);
+        let mut modified: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
+        let mut requests = Vec::new();
+        for key in wanted.into_iter().map(thumb_key) {
+            if self.thumbs.contains_key(&key) || self.thumbs_asked.contains(&key) {
+                continue;
+            }
+            let mime = self.extensions.mime.of_name(&key.0, false);
+            if thumbs::can_thumbnail(&mime, &thumbnailers) {
+                modified.insert(key.0.clone(), key.1);
+                requests.push((key.0.clone(), mime));
+                self.thumbs_asked.insert(key);
+            } else {
+                self.thumbs.insert(key, None);
+            }
+        }
+        if requests.is_empty() {
+            return None;
+        }
         let generation = self.thumb_generation.load(Ordering::Relaxed);
-        let stream = crate::fs::thumbs::generate(requests, &thumbnailers, &self.thumb_generation, generation);
-        Task::run(stream, move |(path, thumb)| {
+        let stream = thumbs::generate(requests, &thumbnailers, &self.thumb_generation, generation);
+        Some(Task::run(stream, move |(path, thumb)| {
             let stamp = modified.get(&path).copied().flatten();
             Message::Thumb((path, stamp), thumb)
-        })
+        }))
     }
 
     #[must_use]

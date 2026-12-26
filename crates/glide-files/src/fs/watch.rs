@@ -2,11 +2,12 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 const SETTLE: Duration = Duration::from_millis(120);
+const BURST: Duration = Duration::from_millis(500);
 const POLL_MS: i32 = 500;
 const FALLBACK: Duration = Duration::from_secs(1);
 const MASK: u32 = libc::IN_CREATE
@@ -52,38 +53,48 @@ fn wait_readable(fd: &OwnedFd, timeout_ms: i32) -> bool {
     unsafe { libc::poll(&raw mut poll, 1, timeout_ms) > 0 }
 }
 
-#[must_use]
-pub fn lost_a_folder(events: &[u8]) -> bool {
+fn records(events: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
     let mut at = 0;
-    while let Some(header) = events.get(at..at + EVENT_HEADER) {
+    std::iter::from_fn(move || {
+        let header = events.get(at..at + EVENT_HEADER)?;
         let field =
             |from: usize| u32::from_ne_bytes([header[from], header[from + 1], header[from + 2], header[from + 3]]);
-        if field(4) & GONE != 0 {
-            return true;
-        }
-        at += EVENT_HEADER + field(12) as usize;
-    }
-    false
+        let name = at + EVENT_HEADER;
+        at = name + field(12) as usize;
+        Some((field(4), events.get(name..at).unwrap_or_default()))
+    })
 }
 
-fn drain(fd: &OwnedFd) -> bool {
+#[must_use]
+pub fn lost_a_folder(events: &[u8]) -> bool {
+    records(events).any(|(mask, _)| mask & GONE != 0)
+}
+
+#[must_use]
+pub fn touches_shown(events: &[u8]) -> bool {
+    records(events).any(|(_, name)| !name.starts_with(b"."))
+}
+
+fn drain(fd: &OwnedFd, hidden: bool) -> (bool, bool) {
     let mut buffer = [0_u8; 4096];
-    let mut gone = false;
+    let (mut gone, mut told) = (false, hidden);
     loop {
         // SAFETY: `buffer` is writable for its full length and `fd` is non-blocking.
         let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
         let Ok(read) = usize::try_from(read) else {
-            return gone;
+            return (gone, told);
         };
         if read == 0 {
-            return gone;
+            return (gone, told);
         }
         gone |= lost_a_folder(&buffer[..read]);
+        told = told || touches_shown(&buffer[..read]);
     }
 }
 
-fn watch(watch: &Watch, sender: &UnboundedSender<()>) -> bool {
+fn watch(watch: &Watch, hidden: bool, sender: &UnboundedSender<()>) -> bool {
     let seen = stamps(&watch.unwatched);
+    let mut last: Option<Instant> = None;
     while !sender.is_closed() {
         if !wait_readable(&watch.fd, POLL_MS) {
             if !watch.unwatched.is_empty() && stamps(&watch.unwatched) != seen {
@@ -91,9 +102,10 @@ fn watch(watch: &Watch, sender: &UnboundedSender<()>) -> bool {
             }
             continue;
         }
-        std::thread::sleep(SETTLE);
-        let gone = drain(&watch.fd);
-        if sender.unbounded_send(()).is_err() {
+        std::thread::sleep(if last.is_some_and(|at| at.elapsed() < BURST) { BURST } else { SETTLE });
+        let (gone, told) = drain(&watch.fd, hidden);
+        last = Some(Instant::now());
+        if told && sender.unbounded_send(()).is_err() {
             return false;
         }
         if gone {
@@ -109,7 +121,7 @@ fn stamps(dirs: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
         .collect()
 }
 
-fn follow(dirs: &[PathBuf], sender: &UnboundedSender<()>) {
+fn follow(dirs: &[PathBuf], hidden: bool, sender: &UnboundedSender<()>) {
     let mut seen = stamps(dirs);
     while !sender.is_closed() {
         if let Some(found) = inotify(dirs) {
@@ -117,7 +129,7 @@ fn follow(dirs: &[PathBuf], sender: &UnboundedSender<()>) {
             if missed && sender.unbounded_send(()).is_err() {
                 return;
             }
-            if !watch(&found, sender) {
+            if !watch(&found, hidden, sender) {
                 return;
             }
             seen = stamps(dirs);
@@ -137,8 +149,20 @@ fn follow(dirs: &[PathBuf], sender: &UnboundedSender<()>) {
 #[must_use]
 #[allow(clippy::ptr_arg)] // Subscription::run_with hands the keyed data back as `&Vec<PathBuf>`
 pub fn changes(dirs: &Vec<PathBuf>) -> UnboundedReceiver<()> {
+    listen(dirs, true)
+}
+
+#[must_use]
+#[allow(clippy::ptr_arg)] // Subscription::run_with hands the keyed data back as `&Vec<PathBuf>`
+pub fn shown_changes(dirs: &Vec<PathBuf>) -> UnboundedReceiver<()> {
+    listen(dirs, false)
+}
+
+fn listen(dirs: &[PathBuf], hidden: bool) -> UnboundedReceiver<()> {
     let (sender, receiver) = unbounded();
-    let dirs = dirs.clone();
-    let _ = std::thread::Builder::new().name(String::from("glide-files-watch")).spawn(move || follow(&dirs, &sender));
+    let dirs = dirs.to_vec();
+    let _ = std::thread::Builder::new()
+        .name(String::from("glide-files-watch"))
+        .spawn(move || follow(&dirs, hidden, &sender));
     receiver
 }

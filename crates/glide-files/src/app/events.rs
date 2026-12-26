@@ -8,10 +8,11 @@ use iced::{Element, Subscription, Task, window};
 
 use super::{App, MODAL_ID, Message, PATH_ID, SEARCH_ID, Step, ViewMode, quit};
 use crate::dnd;
-use crate::fs::mounted_drives;
+use crate::fs::{mounted_drives, watch};
 use crate::i18n::Key;
 
-const POLL: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_secs(10);
+const QUIT_POLL: Duration = Duration::from_secs(2);
 const IDLE_POLL: Duration = Duration::from_secs(20);
 const QUIT_GRACE: Duration = Duration::from_secs(5);
 const DRAG_TICK: Duration = Duration::from_millis(120);
@@ -33,15 +34,14 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let awake = self.window.focused || !self.jobs.is_empty() || self.quit_requested.is_some();
-        let mut subscriptions = vec![iced::time::every(if awake { POLL } else { IDLE_POLL }).map(|_| Message::Tick)];
+        let mut subscriptions = vec![iced::time::every(self.poll_every()).map(|_| Message::Tick)];
         if self.motion.is_animating(Instant::now()) {
             subscriptions.push(window::frames().map(Message::Frame));
         }
         subscriptions.push(Subscription::run(crate::service::requests).map(Message::Service));
         subscriptions.push(Subscription::run(crate::fs::volumes::changes).map(|()| Message::VolumesChanged));
-        subscriptions
-            .push(Subscription::run_with(self.watched(), crate::fs::watch::changes).map(|()| Message::DirChanged));
+        let changes = if self.show_hidden { watch::changes } else { watch::shown_changes };
+        subscriptions.push(Subscription::run_with(self.watched(), changes).map(|()| Message::DirChanged));
         if let Some(handles) = self.handles {
             subscriptions.push(Subscription::run_with(handles, dnd::events).map(Message::Dnd));
         }
@@ -53,6 +53,16 @@ impl App {
             subscriptions.push(iced::time::every(DRAG_TICK).map(|_| Message::DragTick));
         }
         Subscription::batch(subscriptions)
+    }
+
+    pub(super) fn poll_every(&self) -> Duration {
+        if self.quit_requested.is_some() {
+            QUIT_POLL
+        } else if self.window.focused {
+            POLL
+        } else {
+            IDLE_POLL
+        }
     }
 
     pub fn follow_window(&mut self, window: Window) {

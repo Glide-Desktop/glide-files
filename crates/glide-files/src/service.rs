@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use glide_bus::Connection;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -15,9 +15,10 @@ const SEARCH_PATH: &str = "/org/glide/Files/SearchProvider";
 const INDEX_DEPTH: usize = 4;
 const INDEX_LIMIT: usize = 5000;
 const INDEX_AGE: std::time::Duration = std::time::Duration::from_mins(1);
+const INDEX_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 const SEARCH_LIMIT: usize = 20;
 
-type Index = std::sync::Arc<Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>>;
+type Index = std::sync::Arc<(Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>, Condvar)>;
 
 struct Folders {
     requests: UnboundedSender<Request>,
@@ -99,11 +100,15 @@ pub(crate) fn index_folders(root: &Path, depth: usize, limit: usize) -> Vec<Path
 
 impl Folders {
     fn folders(&self) -> Vec<PathBuf> {
-        let known = self.cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let (cache, ready) = &*self.cache;
+        let known = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if known.as_ref().is_none_or(|(at, _)| at.elapsed() >= INDEX_AGE) {
             refresh_index(&self.cache, &self.refreshing);
         }
-        known.map(|(_, folders)| folders).unwrap_or_default()
+        let (known, _) = ready
+            .wait_timeout_while(known, INDEX_WAIT, |known| known.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        known.as_ref().map(|(_, folders)| folders.clone()).unwrap_or_default()
     }
 }
 
@@ -116,7 +121,8 @@ fn refresh_index(cache: &Index, refreshing: &std::sync::Arc<std::sync::atomic::A
     let spawned = std::thread::Builder::new().name(String::from("glide-files-index")).spawn(move || {
         let home = crate::fs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let folders = index_folders(&home, INDEX_DEPTH, INDEX_LIMIT);
-        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), folders));
+        *cache.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), folders));
+        cache.1.notify_all();
         busy.store(false, Ordering::Release);
     });
     if spawned.is_err() {
@@ -218,7 +224,6 @@ pub enum Claim {
 pub fn claim() -> Claim {
     let (sender, receiver) = unbounded();
     let folders = Folders { requests: sender.clone(), cache: Index::default(), refreshing: std::sync::Arc::default() };
-    let (index, indexing) = (folders.cache.clone(), folders.refreshing.clone());
     let menu = quicklist(sender.clone());
     let built = glide_bus::connection::Builder::session()
         .and_then(|builder| builder.serve_at(OBJECT, FileManager { requests: sender }))
@@ -235,9 +240,7 @@ pub fn claim() -> Claim {
         Err(_) => return Claim::Unavailable,
     }
     let _ = connection.request_name_with_flags(FILE_MANAGER, flags);
-    if connection.request_name_with_flags(SEARCH_NAME, flags).is_ok() {
-        refresh_index(&index, &indexing);
-    }
+    let _ = connection.request_name_with_flags(SEARCH_NAME, flags);
     glide_app::quicklist::keep_announced(&connection, "glide-files");
     let _ = SERVICE.set(Service { _connection: connection, requests: Mutex::new(Some(receiver)) });
     Claim::First
@@ -260,6 +263,21 @@ mod tests {
         let text = "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Завантаження\"\nXDG_MUSIC_DIR=\"$HOME/\"\nXDG_VIDEOS_DIR=\"/media/films\"\n";
         let home = Path::new("/home/me");
         assert_eq!(user_dirs(text, home), [home.join("Завантаження"), PathBuf::from("/media/films")]);
+    }
+
+    #[test]
+    fn the_first_search_waits_for_the_folder_index() {
+        let folders =
+            Folders { requests: unbounded().0, cache: Index::default(), refreshing: std::sync::Arc::default() };
+        folders.refreshing.store(true, std::sync::atomic::Ordering::Release);
+        let cache = folders.cache.clone();
+        let indexing = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            *cache.0.lock().expect("index") = Some((std::time::Instant::now(), vec![PathBuf::from("/a")]));
+            cache.1.notify_all();
+        });
+        assert_eq!(folders.folders(), [PathBuf::from("/a")]);
+        indexing.join().expect("index thread");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -195,6 +195,9 @@ pub fn make(input: &Path, mime: &str, thumbnailers: &[Thumbnailer]) -> Option<Pa
 
 #[must_use]
 pub fn make_in(dir: &Path, input: &Path, mime: &str, thumbnailers: &[Thumbnailer]) -> Option<PathBuf> {
+    if input.starts_with(dir) {
+        return None;
+    }
     let meta = std::fs::metadata(input).ok().filter(std::fs::Metadata::is_file)?;
     let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
     let output = dir.join(cache_name(input, modified, meta.len()));
@@ -318,9 +321,21 @@ pub(crate) fn generate(
     receiver
 }
 
+pub(crate) fn withdraw(owner: &Arc<AtomicU64>, keep: impl Fn(&Path) -> bool) -> HashSet<PathBuf> {
+    let mut dropped = HashSet::new();
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner).retain(|(path, _, _, latest, _, _)| {
+        let stays = !Arc::ptr_eq(latest, owner) || keep(path);
+        if !stays {
+            dropped.insert(path.clone());
+        }
+        stays
+    });
+    dropped
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ACTIVE, Thumbnailer, WORKERS, generate, run_thumbnailer};
+    use super::{ACTIVE, Thumbnailer, WORKERS, generate, run_thumbnailer, withdraw};
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::sync::Arc;
@@ -352,6 +367,37 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(seen, 200, "every queued request is answered");
+    }
+
+    #[test]
+    fn a_withdrawn_request_is_either_answered_or_given_back() {
+        let thumbnailers = Arc::new(Vec::new());
+        let latest = Arc::new(AtomicU64::new(3));
+        let requests = (0..500)
+            .map(|index| {
+                (std::path::PathBuf::from(format!("/no-such-glide-thumb/w/{index}.png")), String::from("image/png"))
+            })
+            .collect();
+        let mut receiver = generate(requests, &thumbnailers, &latest, 3);
+        let kept = std::path::Path::new("/no-such-glide-thumb/w/499.png");
+        let dropped = withdraw(&latest, |path| path == kept);
+        assert!(!dropped.contains(kept));
+        let mut answered = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match receiver.try_recv() {
+                Ok((path, _)) => {
+                    assert!(!dropped.contains(&path));
+                    answered += 1;
+                }
+                Err(err) if err.is_closed() => break,
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline, "the stream closes once its jobs are done");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        assert_eq!(answered + dropped.len(), 500);
     }
 
     #[test]

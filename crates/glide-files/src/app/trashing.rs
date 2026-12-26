@@ -19,7 +19,7 @@ impl App {
         let (trash, mounts, lang) = (self.trash.clone(), self.mounts(), self.lang);
         run(move || Outcome {
             text: std::iter::once(trash.clone())
-                .chain(trash.on_volumes(&mounts))
+                .chain(trash.elsewhere(&mounts))
                 .filter_map(|trash| trash.empty().err())
                 .collect::<Vec<_>>()
                 .first()

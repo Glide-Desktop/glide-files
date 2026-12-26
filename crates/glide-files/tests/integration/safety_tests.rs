@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use glide_files::fs::jobs::{Answer, Choice, Op, Progress, Question, Sink, delete, transfer};
 use glide_files::fs::listing::searchable;
 use glide_files::fs::tags;
-use glide_files::fs::watch::{changes, lost_a_folder};
+use glide_files::fs::watch::{changes, lost_a_folder, touches_shown};
 use glide_files::fs::{Trash, create_from_template, path_from_arg, rename_item};
 
 fn scratch(tag: &str) -> PathBuf {
@@ -208,6 +208,15 @@ fn the_watcher_notices_when_the_folder_itself_goes_away() {
     assert!(lost_a_folder(&[created.clone(), deleted].concat()));
     assert!(lost_a_folder(&event(libc::IN_IGNORED, b"")));
     assert!(!lost_a_folder(&created[..10]), "a cut-off record is ignored");
+}
+
+#[test]
+fn only_events_of_hidden_names_can_be_passed_over() {
+    let hidden = event(libc::IN_CLOSE_WRITE, b".zsh_history\0\0\0\0");
+    assert!(!touches_shown(&hidden));
+    assert!(touches_shown(&[hidden, event(libc::IN_CREATE, b"new.txt\0")].concat()));
+    assert!(touches_shown(&event(libc::IN_ATTRIB, b"")), "the folder itself");
+    assert!(touches_shown(&event(libc::IN_Q_OVERFLOW, b"")), "events were lost");
 }
 
 fn heard(stream: &mut iced::futures::channel::mpsc::UnboundedReceiver<()>, within: Duration) -> bool {

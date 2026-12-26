@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::widget::operation;
@@ -10,6 +11,7 @@ use super::{App, Field, Message, SEARCH_ID, blocking};
 use crate::fs::{FileEntry, home_dir, search_recursive, sort_entries};
 
 const SEARCH_LIMIT: usize = 500;
+const SEARCH_REST: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Search {
@@ -18,9 +20,9 @@ pub struct Search {
 }
 
 impl App {
-    pub(super) fn search_found(&mut self, mut found: Vec<FileEntry>) {
+    pub(super) fn search_found(&mut self, mut found: Vec<FileEntry>) -> Task<Message> {
         sort_entries(&mut found, self.sort);
-        self.entries = found;
+        *self.entries = found;
         self.filter_for_chooser();
         let listed: HashSet<&Path> = self.entries.iter().map(|entry| entry.path.as_path()).collect();
         self.selection.retain(|selected| listed.contains(selected.as_path()));
@@ -28,6 +30,19 @@ impl App {
         if let Some(search) = &mut self.search {
             search.pending = false;
         }
+        self.searched_at = Some(Instant::now());
+        if self.refresh_pending { search_later(SEARCH_REST) } else { Task::none() }
+    }
+
+    pub(super) fn search_waits(&mut self) -> Option<Task<Message>> {
+        let pending = self.search.as_ref().filter(|_| self.is_searching())?.pending;
+        let rest = self.searched_at.map_or(Duration::ZERO, |at| SEARCH_REST.saturating_sub(at.elapsed()));
+        if !pending && rest.is_zero() {
+            self.refresh_pending = false;
+            return None;
+        }
+        let known = std::mem::replace(&mut self.refresh_pending, true);
+        Some(if pending || known { Task::none() } else { search_later(rest) })
     }
 
     #[must_use]
@@ -58,6 +73,7 @@ impl App {
         };
         self.nav_generation += 1;
         self.navigating = false;
+        self.refreshing = false;
         self.refresh_pending = false;
         self.enter(home.clone());
         self.history.truncate(self.history_index + 1);
@@ -91,4 +107,8 @@ impl App {
             move |found| Message::SearchResults(generation, found.unwrap_or_default()),
         )
     }
+}
+
+fn search_later(rest: Duration) -> Task<Message> {
+    Task::perform(blocking(move || std::thread::sleep(rest)), |_| Message::DirChanged)
 }

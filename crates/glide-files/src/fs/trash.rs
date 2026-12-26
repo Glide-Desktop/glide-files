@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use super::entry::LocalTime;
 use super::operations::{move_path, occupied, remove_recursive, unique_path};
-use super::places::data_home;
+use super::places::{data_home, local_mounts};
 use super::uri::{decode_path, encode_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,17 +57,35 @@ impl Trash {
         path.parent() == Some(self.files().as_path()) || Self::owner(path).is_some_and(|trash| trash.top().is_some())
     }
 
+    pub(crate) fn ensure(&self) -> io::Result<()> {
+        std::fs::create_dir_all(self.files())?;
+        std::fs::create_dir_all(self.info_dir())
+    }
+
+    #[must_use]
+    pub(crate) fn elsewhere(&self, mounts: &[PathBuf]) -> Vec<Self> {
+        self.on_volumes(&[mounts, &local_mounts()].concat())
+    }
+
     #[must_use]
     pub fn on_volumes(&self, mounts: &[PathBuf]) -> Vec<Self> {
         let uid = uid();
         let mut found: Vec<Self> = Vec::new();
+        let mut seen = Vec::new();
         for top in mounts {
             let shared = top.join(".Trash");
             let roots = [(top.join(format!(".Trash-{uid}")), true), (shared.join(uid.to_string()), sticky(&shared))];
             for (root, trusted) in roots {
-                let owned = std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid);
+                let Some(id) = std::fs::symlink_metadata(&root)
+                    .ok()
+                    .filter(|meta| trusted && meta.is_dir() && meta.uid() == uid)
+                    .map(|meta| (meta.dev(), meta.ino()))
+                else {
+                    continue;
+                };
                 let trash = Self::new(root);
-                if trusted && owned && trash != *self && confined(top, &trash.files()) && !found.contains(&trash) {
+                if trash != *self && confined(top, &trash.files()) && !seen.contains(&id) {
+                    seen.push(id);
                     found.push(trash);
                 }
             }
@@ -114,8 +132,7 @@ impl Trash {
             plain_or_new_dir(&trash.files())?;
             plain_or_new_dir(&trash.info_dir())?;
         } else {
-            std::fs::create_dir_all(trash.files())?;
-            std::fs::create_dir_all(trash.info_dir())?;
+            trash.ensure()?;
         }
         let deleted = LocalTime::of(SystemTime::now()).map(LocalTime::iso);
         let recorded = top

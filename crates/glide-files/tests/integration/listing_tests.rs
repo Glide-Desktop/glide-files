@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use glide_files::fs::watch::changes;
+use glide_files::fs::watch::{changes, shown_changes};
 use glide_files::widgets::content::visible_rows;
 
 fn scratch(tag: &str) -> PathBuf {
@@ -78,4 +78,23 @@ fn only_rows_near_the_viewport_are_built() {
     assert!(middle.len() < 12);
     assert_eq!(visible_rows(3, 100.0, 20.0, 0.0, 5000.0), 0..3);
     assert_eq!(visible_rows(0, 100.0, 20.0, 0.0, 500.0), 0..0);
+}
+
+#[test]
+fn a_view_without_hidden_files_ignores_writes_to_them() {
+    let dir = scratch("watch-hidden");
+    let mut shown = shown_changes(&vec![dir.clone()]);
+    let mut all = changes(&vec![dir.clone()]);
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(dir.join(".history"), b"x").expect("hidden");
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(shown.try_recv().is_err(), "nothing on screen has changed");
+    assert!(all.try_recv().is_ok(), "a view with hidden files is told");
+    std::fs::rename(dir.join(".history"), dir.join("history")).expect("rename");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while shown.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "a file that comes into view is reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

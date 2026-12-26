@@ -138,6 +138,8 @@ fn path(index: usize) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/nowhere/{index}.txt"))
 }
 
+const INSIDE: (f64, f64) = (400.0, 300.0);
+
 fn listed_app() -> glide_files::App {
     use glide_files::fs::{FileCategory, FileEntry};
     let (mut app, _) = glide_files::App::new();
@@ -145,7 +147,7 @@ fn listed_app() -> glide_files::App {
     std::fs::create_dir_all(&empty).expect("scratch");
     app.current = empty;
     app.view = ViewMode::List;
-    app.entries = (0..6)
+    *app.entries = (0..6)
         .map(|index| FileEntry {
             name: format!("{index}.txt"),
             path: path(index),
@@ -228,9 +230,12 @@ fn a_drop_from_another_app_copies_into_the_folder_unless_it_is_already_there() {
     let scratch = std::env::temp_dir().join(format!("glide-drop-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).expect("scratch");
     app.current = scratch.clone();
-    let _ = app.update(Message::Dnd(Dnd::Drop { paths: vec![scratch.join("here.txt")], at: (5.0, 5.0), moved: false }));
+    let _ = app.update(Message::Dnd(Dnd::Drop { paths: vec![scratch.join("here.txt")], at: INSIDE, moved: false }));
     assert!(app.jobs.is_empty(), "dropping a folder's own file back into it does nothing");
-    let _ = app.update(Message::Dnd(Dnd::Drop { paths: vec![path(4)], at: (5.0, 5.0), moved: true }));
+    let sidebar = (5.0, 300.0);
+    let _ = app.update(Message::Dnd(Dnd::Drop { paths: vec![path(4)], at: sidebar, moved: true }));
+    assert!(app.jobs.is_empty(), "a drop on the sidebar never lands in the open folder");
+    let _ = app.update(Message::Dnd(Dnd::Drop { paths: vec![path(4)], at: INSIDE, moved: true }));
     assert_eq!(app.jobs.len(), 1, "a foreign file starts a transfer");
     let _ = std::fs::remove_dir_all(scratch);
 }
@@ -249,12 +254,9 @@ fn web_content_dropped_from_another_app_becomes_a_file() {
         name: Some(String::from("logo.svg")),
     };
     let text = Dropped::Data { mime: "text/plain", extension: "txt", image: false };
-    let _ = app.update(Message::Dnd(Dnd::DroppedData { at: (5.0, 5.0), bytes: b"<svg/>".to_vec(), kind: named }));
-    let _ = app.update(Message::Dnd(Dnd::DroppedData {
-        at: (5.0, 5.0),
-        bytes: b"https://example.com/".to_vec(),
-        kind: text,
-    }));
+    let _ = app.update(Message::Dnd(Dnd::DroppedData { at: INSIDE, bytes: b"<svg/>".to_vec(), kind: named }));
+    let _ =
+        app.update(Message::Dnd(Dnd::DroppedData { at: INSIDE, bytes: b"https://example.com/".to_vec(), kind: text }));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let (logo, note) = (scratch.join("logo.svg"), scratch.join("Dropped text.txt"));
     while !(logo.exists() && note.exists()) && std::time::Instant::now() < deadline {
@@ -265,7 +267,7 @@ fn web_content_dropped_from_another_app_becomes_a_file() {
 
     app.current = app.trash.files();
     let image = Dropped::Data { mime: "image/png", extension: "png", image: true };
-    let task = app.update(Message::Dnd(Dnd::DroppedData { at: (5.0, 5.0), bytes: vec![1, 2, 3], kind: image }));
+    let task = app.update(Message::Dnd(Dnd::DroppedData { at: INSIDE, bytes: vec![1, 2, 3], kind: image }));
     assert_eq!(task.units(), 0, "nothing is written into the Trash");
     let _ = std::fs::remove_dir_all(scratch);
 }
@@ -767,9 +769,9 @@ fn renaming_a_search_result_runs_the_search_again() {
     std::fs::create_dir_all(&scratch).expect("scratch");
     std::fs::write(scratch.join("old.txt"), b"x").expect("file");
     app.current = scratch.clone();
-    app.entries = FileEntry::from_path(scratch.join("old.txt")).into_iter().collect();
+    *app.entries = FileEntry::from_path(scratch.join("old.txt")).into_iter().collect();
     let _ = app.update(Message::TypeToSearch(String::from("o")));
-    app.entries = FileEntry::from_path(scratch.join("old.txt")).into_iter().collect();
+    *app.entries = FileEntry::from_path(scratch.join("old.txt")).into_iter().collect();
     if let Some(search) = app.search.as_mut() {
         search.pending = false;
     }
@@ -1119,7 +1121,8 @@ fn the_trash_view_watches_the_trash_of_every_mounted_volume() {
     let mut app = listed_app();
     app.current = app.trash.files();
     std::fs::create_dir_all(&app.current).expect("the home trash exists, as it does once anything was trashed");
-    let found = survey(&app.trash, std::slice::from_ref(&usb), app.current.clone());
+    let mounted = std::slice::from_ref(&usb);
+    let found = survey(&app.trash, &app.trash.on_volumes(mounted), mounted, app.current.clone());
     assert_eq!((found.elsewhere.clone(), found.fallback.clone()), (vec![files.clone()], None));
     assert!(found.trash_count >= 1, "the item on the stick is counted");
     let _ = app.update(Message::Surveyed(Some(Box::new(found))));
@@ -1133,7 +1136,7 @@ fn the_trash_view_watches_the_trash_of_every_mounted_volume() {
 fn a_folder_removed_while_open_is_left_for_its_nearest_parent() {
     use glide_files::app::survey;
     let gone = std::env::temp_dir().join(format!("glide-gone-{}", std::process::id())).join("deep/er");
-    let found = survey(&glide_files::fs::Trash::user(), &[], gone.clone());
+    let found = survey(&glide_files::fs::Trash::user(), &[], &[], gone.clone());
     assert_eq!(found.fallback, Some(std::env::temp_dir()), "the checks run off the UI thread and report back");
     assert_eq!(found.current, gone);
 }
@@ -1414,7 +1417,7 @@ fn the_file_dialog_refuses_every_file_manager_action() {
     let mut app = chooser_app(glide_files::chooser::Mode::Open);
     let _ = app.update(Message::Pressed(path(1)));
     let _ = app.update(Message::Released);
-    let before = app.entries.clone();
+    let before = app.entries.to_vec();
     for message in [
         Message::Trash,
         Message::Delete,
@@ -1432,7 +1435,7 @@ fn the_file_dialog_refuses_every_file_manager_action() {
         assert!(app.modal.is_none() && app.menu.is_none() && app.renaming.is_none(), "{message:?} went through");
         assert!(app.jobs.is_empty(), "{message:?} started a job");
     }
-    assert_eq!(app.entries, before);
+    assert_eq!(*app.entries, before);
     assert!(app.clipboard.is_none());
 }
 
@@ -1566,7 +1569,7 @@ fn a_program_offers_run_and_an_unmarked_one_asks_before_it_starts() {
     }
     let mut app = listed_app();
     app.current.clone_from(&root);
-    app.entries = glide_files::fs::read_directory(&root, false, app.sort).expect("listing");
+    *app.entries = glide_files::fs::read_directory(&root, false, app.sort).expect("listing");
     let labels = |app: &glide_files::App| -> Vec<String> {
         let menu = app.menu.as_ref().expect("menu");
         menu::entries(app, menu)
@@ -1579,11 +1582,11 @@ fn a_program_offers_run_and_an_unmarked_one_asks_before_it_starts() {
     };
     let (run, in_terminal) = (Key::Run.text(app.lang), Key::RunInTerminal.text(app.lang));
 
-    app.selection = [root.join("notes.txt")].into_iter().collect();
+    *app.selection = [root.join("notes.txt")].into_iter().collect();
     let _ = app.update(Message::KeyMenu);
     assert!(!labels(&app).iter().any(|label| label == run), "a text file is not a program");
 
-    app.selection = [root.join("job.sh")].into_iter().collect();
+    *app.selection = [root.join("job.sh")].into_iter().collect();
     let _ = app.update(Message::KeyMenu);
     assert!(!labels(&app).iter().any(|label| label == run), "the file is probed off the UI thread");
     let probed = glide_files::fs::run::probe(&root.join("job.sh"));
@@ -1591,7 +1594,7 @@ fn a_program_offers_run_and_an_unmarked_one_asks_before_it_starts() {
     let shown = labels(&app);
     assert!(shown.iter().any(|label| label == run) && shown.iter().any(|label| label == in_terminal));
 
-    app.selection = [root.join("Game.AppImage")].into_iter().collect();
+    *app.selection = [root.join("Game.AppImage")].into_iter().collect();
     let _ = app.update(Message::Run(false));
     assert!(
         matches!(app.modal.as_ref().map(|modal| &modal.dialog), Some(Dialog::AllowRun { terminal: false, .. })),
@@ -1633,7 +1636,7 @@ fn a_program_offers_run_and_an_unmarked_one_asks_before_it_starts() {
 }
 
 fn select(app: &mut glide_files::App, picked: &[usize]) {
-    app.selection = picked.iter().map(|&index| path(index)).collect();
+    *app.selection = picked.iter().map(|&index| path(index)).collect();
 }
 
 #[test]
@@ -1733,13 +1736,13 @@ fn archives_offer_extraction_and_anything_can_be_compressed() {
             })
             .collect()
     };
-    app.selection = [path(1)].into_iter().collect();
+    *app.selection = [path(1)].into_iter().collect();
     let _ = app.update(Message::KeyMenu);
     let shown = labels(&app);
     assert!(shown.iter().any(|label| label == Key::Compress.text(app.lang)));
     assert!(!shown.iter().any(|label| label == Key::ExtractHere.text(app.lang)), "a text file is no archive");
 
-    app.selection = [app.entries[2].path.clone()].into_iter().collect();
+    *app.selection = [app.entries[2].path.clone()].into_iter().collect();
     let _ = app.update(Message::KeyMenu);
     assert!(labels(&app).iter().any(|label| label == Key::ExtractHere.text(app.lang)));
 

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use glide_sdk::anim::{Fade, Speed};
 
-use super::{App, Dialog, JOB_CARDS, Menu, Modal, Notice};
+use super::{App, Dialog, JOB_CARDS, Menu, Modal, Notice, Tracked};
 use crate::config::ListColumn;
 use crate::widgets;
 
@@ -22,7 +22,7 @@ pub enum Hover {
 pub struct Surfaces {
     hover: HashMap<Hover, (Fade, Fade)>,
     select: HashMap<PathBuf, Fade>,
-    select_signature: (usize, u64),
+    selection_seen: Option<u64>,
     pub menu: Fade,
     pub menu_ghost: Option<Menu>,
     pub toast: Fade,
@@ -38,7 +38,7 @@ impl Surfaces {
             operations: Fade::asymmetric(false, Speed::SLIDE, Speed::FADE),
             hover: HashMap::new(),
             select: HashMap::new(),
-            select_signature: (0, 0),
+            selection_seen: None,
             menu: Fade::asymmetric(false, Speed::SLIDE, Speed::FADE),
             menu_ghost: None,
             toast: Fade::asymmetric(false, Speed::ARRIVE, Speed::FADE),
@@ -83,15 +83,11 @@ impl Surfaces {
         self.select.get(path).map_or(0.0, |fade| fade.progress(now))
     }
 
-    fn sync_selection(&mut self, selection: &HashSet<PathBuf>, now: Instant) {
-        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-        let hasher = BuildHasherDefault::<DefaultHasher>::default();
-        let signature = (selection.len(), selection.iter().fold(0, |sum, path| sum ^ hasher.hash_one(path)));
-        if signature == self.select_signature {
+    fn sync_selection(&mut self, selection: &Tracked<HashSet<PathBuf>>, now: Instant) {
+        if self.selection_seen.replace(selection.revision()) == Some(selection.revision()) {
             return;
         }
-        self.select_signature = signature;
-        for path in selection {
+        for path in selection.iter() {
             self.select.entry(path.clone()).or_insert_with(|| Fade::new(false, Speed::COLOR)).set(true, now);
         }
         for (path, fade) in &mut self.select {

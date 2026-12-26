@@ -288,12 +288,11 @@ fn open_with<'a>(
     chosen: &'a str, always: bool,
 ) -> Parts<'a> {
     let lang = app.lang;
-    let (matching, others) = app.open_with_apps(targets, &modal.input);
     let paths: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
-    let has_selection = matching.iter().chain(&others).any(|entry| entry.id == chosen);
-    let rows: Vec<Element<'a, Message>> = matching
-        .into_iter()
-        .chain(others)
+    let has_selection = app.open_with.iter().any(|entry| entry.id == chosen);
+    let rows: Vec<Element<'a, Message>> = app
+        .open_with
+        .iter()
         .map(|entry| {
             let icon = app_icon(app, entry.icon.as_deref(), 22.0, paint);
             let name = elide(&entry.name, 360.0, TextStyle::CALL);

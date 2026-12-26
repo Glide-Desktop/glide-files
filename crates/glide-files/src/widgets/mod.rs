@@ -15,7 +15,7 @@ use glide_sdk::widget::{art, pane, separator, vertical_separator};
 use iced::widget::{Stack, column, container, mouse_area, opaque, row};
 use iced::{Alignment, Color, Element, Fill, Length, Padding};
 
-use crate::app::{App, Hover, Message, Notice, NoticeAction};
+use crate::app::{App, Hover, Message, Notice, NoticeAction, THUMB_MIN};
 use crate::fs::FileEntry;
 use crate::i18n::Key;
 use crate::icons::Icon;
@@ -109,7 +109,7 @@ fn trash_banner(app: &App) -> Element<'_, Message> {
     use glide_sdk::widget::{Size, elide_end, measure};
     let t = &app.theme;
     let lang = app.lang;
-    let restorable = app.selected_entries().any(|e| app.trash.is_top_level(&e.path));
+    let restorable = app.in_trash() && app.selected_entries().any(|e| app.trash.is_top_level(&e.path));
     let title = Key::Trash.text(lang);
     let buttons = [Key::Restore, Key::EmptyTrash];
     let taken: f32 = buttons.iter().map(|key| Size::Small.width(key.text(lang)) + theme::SP3).sum();
@@ -223,7 +223,7 @@ impl glide_sdk::widget::Glyph for Icon {
 #[must_use]
 pub(crate) fn file_icon<'a>(app: &App, entry: &FileEntry, size: f32) -> Element<'a, Message> {
     let opacity = if app.is_cut(&entry.path) { 0.45 } else { 1.0 };
-    if size >= 32.0
+    if size >= THUMB_MIN
         && let Some(thumb) = app.thumbnail(entry)
     {
         return art(Art::from_path(thumb), size, opacity);

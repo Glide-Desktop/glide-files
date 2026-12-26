@@ -506,3 +506,96 @@ fn a_job_is_placed_on_the_disks_of_its_folders() {
         "a disk keeps its key when another one is unmounted"
     );
 }
+
+#[test]
+fn a_move_on_one_disk_counts_items_without_walking_them() {
+    let root = scratch("same-disk");
+    for index in 0..20 {
+        write(&root.join(format!("album/{index}.txt")), "content");
+    }
+    std::fs::create_dir(root.join("dst")).expect("dst");
+    let sink = Script::default();
+    let report = run(Op::Move, &[root.join("album")], &root.join("dst"), &sink);
+    assert_eq!(report.done.len(), 1);
+    let last = sink.last.borrow().clone();
+    assert_eq!((last.items, last.total_items, last.total_bytes), (1, 1, 0));
+
+    write(&root.join("album/new.txt"), "new");
+    write(&root.join("album/0.txt"), "other");
+    let sink = Script::answering(&[(Choice::Merge, false), (Choice::Skip, false)]);
+    let report = run(Op::Move, &[root.join("album")], &root.join("dst"), &sink);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(read(&root.join("dst/album/new.txt")), "new");
+    assert_eq!(
+        (read(&root.join("dst/album/0.txt")).as_str(), read(&root.join("album/0.txt")).as_str()),
+        ("content", "other")
+    );
+    let last = sink.last.borrow().clone();
+    assert_eq!((last.items, last.total_items), (3, 3), "a merged folder and both files in it");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_folder_moved_to_another_disk_arrives_whole_before_the_original_goes() {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &str| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+    if device("/dev/shm").is_none() || device("/dev/shm") == device("/var/tmp") {
+        return;
+    }
+    let name = format!("glide-cross-{}", std::process::id());
+    let (from, to) = (Path::new("/dev/shm").join(&name), Path::new("/var/tmp").join(&name));
+    let _ = (std::fs::remove_dir_all(&from), std::fs::remove_dir_all(&to));
+    write(&from.join("album/deep/a.txt"), "alpha");
+    std::fs::write(from.join("album/big.bin"), vec![7_u8; 5 << 20]).expect("big");
+    write(&from.join("note.txt"), "note");
+    std::fs::create_dir_all(&to).expect("target");
+    let sink = Script::default();
+    let report = run(Op::Move, &[from.join("album"), from.join("note.txt")], &to, &sink);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(report.done.len(), 2);
+    assert_eq!(read(&to.join("album/deep/a.txt")), "alpha");
+    assert_eq!(std::fs::metadata(to.join("album/big.bin")).expect("big").len(), 5 << 20);
+    assert_eq!(read(&to.join("note.txt")), "note");
+    assert!(!from.join("album").exists() && !from.join("note.txt").exists());
+    let last = sink.last.borrow().clone();
+    assert_eq!((last.bytes, last.items), (last.total_bytes, last.total_items));
+
+    write(&from.join("broken/a.txt"), "keep me");
+    let socket = std::os::unix::net::UnixListener::bind(from.join("broken/socket")).expect("socket");
+    let report = run(Op::Move, &[from.join("broken")], &to, &Script::default());
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(read(&from.join("broken/a.txt")), "keep me", "a folder that cannot be copied whole stays");
+    assert!(!to.join("broken").exists(), "and leaves no half copy");
+    drop(socket);
+    let _ = (std::fs::remove_dir_all(from), std::fs::remove_dir_all(to));
+}
+
+#[derive(Default)]
+struct Counted(RefCell<Vec<Progress>>);
+
+impl Sink for Counted {
+    fn progress(&self, progress: Progress) {
+        self.0.borrow_mut().push(progress);
+    }
+
+    fn ask(&self, _: Question) -> Answer {
+        Answer { choice: Choice::Cancel, for_all: false }
+    }
+}
+
+#[test]
+fn a_large_selection_is_not_reported_file_by_file() {
+    let paths: Vec<PathBuf> = (0..5000).map(|index| PathBuf::from(format!("/nowhere/{index}"))).collect();
+    let started = std::time::Instant::now();
+    let sink = Counted::default();
+    glide_files::fs::jobs::each(&paths, &sink, &AtomicBool::new(false), |path| Ok(path.to_path_buf()));
+    let reports = sink.0.into_inner();
+    assert!(reports.len() <= 3 + started.elapsed().as_millis() as usize / 200, "{} reports", reports.len());
+    assert_eq!(reports.first().map(|first| (first.items, first.total_items)), Some((0, 5000)));
+    assert_eq!(reports.last().map(|last| last.items), Some(5000));
+
+    let sink = Counted::default();
+    glide_files::fs::jobs::each(&paths[..3], &sink, &AtomicBool::new(false), |path| Ok(path.to_path_buf()));
+    let names: Vec<_> = sink.0.into_inner().into_iter().filter_map(|report| report.current).collect();
+    assert!(["0", "1", "2"].iter().all(|name| names.iter().any(|told| told == name)), "a few items are all named");
+}

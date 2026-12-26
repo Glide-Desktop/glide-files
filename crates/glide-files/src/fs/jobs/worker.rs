@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::tree::{Inside, Size, inside, is_special, measure, removing_takes};
 use super::{Answer, Choice, Failure, Op, Progress, Question, Report, Sink};
-use crate::fs::operations::{occupied, remove_recursive, remove_tree, rename_noreplace, unique_path};
+use crate::fs::operations::{
+    flush_volume, flushable_volume, occupied, remove_recursive, remove_tree, rename_noreplace, unique_path,
+};
 
 const CHUNK: u64 = 4 << 20;
-const REPORT_EVERY: Duration = Duration::from_millis(80);
+const FEW: usize = 64;
+const ONE: Size = Size { bytes: 0, items: 1 };
+pub(in crate::fs) const REPORT_EVERY: Duration = Duration::from_millis(250);
 
 struct Worker<'a> {
     op: Op,
@@ -23,6 +27,8 @@ struct Worker<'a> {
     remember_folders: Option<Choice>,
     failures: Vec<Failure>,
     known: HashMap<PathBuf, Size>,
+    measured: bool,
+    flushed_whole: bool,
     placed: Vec<(PathBuf, PathBuf)>,
     halted: bool,
 }
@@ -84,7 +90,7 @@ impl Worker<'_> {
             match self.resolve(source, &dest, folders, meta.is_dir() != existing.is_dir()) {
                 Choice::Cancel => return None,
                 Choice::Skip => {
-                    let size = measure(source, self.cancel);
+                    let size = if self.measured { measure(source, self.cancel) } else { ONE };
                     self.advance(size.bytes, size.items);
                     return None;
                 }
@@ -130,13 +136,20 @@ impl Worker<'_> {
                 Ok(()) => {
                     let size = match self.known.remove(source) {
                         Some(size) => size,
+                        None if !self.measured => ONE,
                         None if meta.is_dir() => measure(&dest, self.cancel),
                         None => Size { bytes: meta.len(), items: 1 },
                     };
                     self.advance(size.bytes, size.items);
                     return Some(dest);
                 }
-                Err(err) if err.kind() == ErrorKind::CrossesDevices => {}
+                Err(err) if err.kind() == ErrorKind::CrossesDevices => {
+                    if !self.measured {
+                        let size = measure(source, self.cancel);
+                        self.progress.total_bytes += size.bytes;
+                        self.progress.total_items += size.items.saturating_sub(1);
+                    }
+                }
                 Err(err) => {
                     self.fail(source, &err);
                     return None;
@@ -146,7 +159,15 @@ impl Worker<'_> {
         let staging = if swap { staging_for(&dest) } else { dest.clone() };
         let failures = self.failures.len();
         let mut created = false;
+        let volume = if self.op == Op::Move && meta.is_dir() { flushable_volume(&staging) } else { None };
+        self.flushed_whole = volume.is_some();
         let copied = self.copy_tree(source, &staging, &mut created);
+        if copied
+            && self.failures.len() == failures
+            && let Some(Err(err)) = volume.as_ref().map(flush_volume)
+        {
+            self.fail(&dest, &err);
+        }
         let clean = copied && self.failures.len() == failures;
         if !copied || self.cancelled() || (strict && !clean) {
             if created {
@@ -189,6 +210,9 @@ impl Worker<'_> {
                 }
             };
             let path = child.path();
+            if !self.measured {
+                self.progress.total_items += 1;
+            }
             if let Some(placed) = self.transfer(&path, dest.join(child.file_name())) {
                 self.placed.push((path, placed));
             }
@@ -303,7 +327,7 @@ impl Worker<'_> {
             }
             self.advance(copied, 0);
         }
-        if self.op == Op::Move {
+        if self.op == Op::Move && (!self.flushed_whole || meta.len() >= CHUNK) {
             output.sync_all()?;
         }
         crate::fs::xattr::copy(source, dest);
@@ -344,15 +368,20 @@ fn unique_beside(dest: &Path, is_dir: bool) -> PathBuf {
 }
 
 pub fn transfer(op: Op, sources: &[PathBuf], target: &Path, sink: &dyn Sink, cancel: &AtomicBool) -> Report {
-    let known: HashMap<PathBuf, Size> =
-        sources.iter().map(|source| (source.clone(), measure(source, cancel))).collect();
+    let device = |meta: io::Result<std::fs::Metadata>| meta.map(|meta| meta.dev()).ok();
+    let here = device(std::fs::metadata(target)).filter(|_| op == Op::Move);
+    let known: HashMap<PathBuf, Size> = sources
+        .iter()
+        .filter(|source| here.is_none() || device(std::fs::symlink_metadata(source)) != here)
+        .map(|source| (source.clone(), measure(source, cancel)))
+        .collect();
     let mut worker = Worker {
         op,
         sink,
         cancel,
         progress: Progress {
             total_bytes: known.values().map(|size| size.bytes).sum(),
-            total_items: known.values().map(|size| size.items).sum(),
+            total_items: known.values().map(|size| size.items).sum::<usize>() + sources.len() - known.len(),
             ..Progress::default()
         },
         reported: Instant::now().checked_sub(REPORT_EVERY).unwrap_or_else(Instant::now),
@@ -360,6 +389,8 @@ pub fn transfer(op: Op, sources: &[PathBuf], target: &Path, sink: &dyn Sink, can
         remember_folders: None,
         failures: Vec::new(),
         known,
+        measured: true,
+        flushed_whole: false,
         placed: Vec::new(),
         halted: false,
     };
@@ -382,6 +413,7 @@ pub fn transfer(op: Op, sources: &[PathBuf], target: &Path, sink: &dyn Sink, can
             continue;
         }
         let dest = if dest == *source { unique_beside(&dest, is_dir) } else { dest };
+        worker.measured = worker.known.contains_key(source);
         if let Some(final_dest) = worker.transfer(source, dest) {
             worker.placed.push((source.clone(), final_dest));
         }
@@ -413,6 +445,8 @@ pub fn copy_exact(source: &Path, dest: &Path) -> io::Result<()> {
         remember_folders: None,
         failures: Vec::new(),
         known: HashMap::new(),
+        measured: true,
+        flushed_whole: false,
         placed: Vec::new(),
         halted: false,
     };
@@ -436,8 +470,13 @@ pub fn delete(paths: &[PathBuf], sink: &dyn Sink, cancel: &AtomicBool) -> Report
 pub fn each(
     paths: &[PathBuf], sink: &dyn Sink, cancel: &AtomicBool, mut apply: impl FnMut(&Path) -> io::Result<PathBuf>,
 ) -> Report {
-    let mut progress = Progress { total_items: paths.len(), ..Progress::default() };
+    let mut progress = Progress {
+        total_items: paths.len(),
+        current: paths.first().and_then(|path| name_of(path)),
+        ..Progress::default()
+    };
     let mut report = Report::default();
+    let mut reported = Instant::now();
     sink.progress(progress.clone());
     for path in paths {
         hold(sink, cancel);
@@ -446,7 +485,10 @@ pub fn each(
             break;
         }
         progress.current = name_of(path);
-        sink.progress(progress.clone());
+        if paths.len() <= FEW || reported.elapsed() >= REPORT_EVERY {
+            reported = Instant::now();
+            sink.progress(progress.clone());
+        }
         match apply(path) {
             Ok(dest) => report.done.push((path.clone(), dest)),
             Err(err) if err.kind() == ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) => {
@@ -456,7 +498,7 @@ pub fn each(
             Err(err) => report.failures.push(Failure::new(path, &err)),
         }
         progress.items += 1;
-        sink.progress(progress.clone());
     }
+    sink.progress(progress);
     report
 }

@@ -25,9 +25,7 @@ impl App {
 
     #[must_use]
     pub(crate) fn is_cut(&self, path: &Path) -> bool {
-        self.clipboard
-            .as_ref()
-            .is_some_and(|clip| clip.action == ClipboardAction::Cut && clip.paths.iter().any(|cut| cut == path))
+        self.clipboard.as_ref().is_some_and(|clip| clip.action == ClipboardAction::Cut) && self.cut.contains(path)
     }
 
     pub(super) fn fill_clipboard(&mut self, action: ClipboardAction) {
@@ -36,6 +34,7 @@ impl App {
             if let Some(link) = &self.dnd {
                 link.send(dnd::Command::SetSelection { paths: paths.clone(), cut: action == ClipboardAction::Cut });
             }
+            self.cut = paths.iter().filter(|_| action == ClipboardAction::Cut).cloned().collect();
             self.clipboard = Some(FileClipboard { action, paths });
         }
     }

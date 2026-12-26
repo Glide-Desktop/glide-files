@@ -1,13 +1,14 @@
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, ErrorKind, Seek};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::jobs::{Failure, Progress, Report, Sink, tree_size_until};
+use super::jobs::{Failure, Progress, REPORT_EVERY, Report, Sink, tree_size_until};
 use super::operations::{occupied, remove_recursive, unique_path};
 
 pub const TOOL: &str = "bsdtar";
@@ -42,6 +43,9 @@ const SUFFIXES: [&str; 28] = [
     ".apk",
     ".cbz",
 ];
+
+const COUNTED: [&str; 12] =
+    [".tar", ".zip", ".jar", ".7z", ".rar", ".iso", ".cab", ".lzh", ".lha", ".xar", ".apk", ".cbz"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {
@@ -87,6 +91,11 @@ pub fn stem(name: &str) -> Option<&str> {
         .and_then(|suffix| name.get(..name.len() - suffix.len()))
 }
 
+fn streamed(archive: &Path) -> bool {
+    let name = archive.to_string_lossy().to_lowercase();
+    !COUNTED.iter().any(|suffix| name.ends_with(suffix))
+}
+
 #[must_use]
 pub fn is_archive(path: &Path) -> bool {
     path.file_name().is_some_and(|name| stem(&name.to_string_lossy()).is_some())
@@ -119,6 +128,8 @@ struct Run<'a> {
     sink: &'a dyn Sink,
     cancel: &'a AtomicBool,
     progress: Progress,
+    reported: Instant,
+    input: Option<(File, u64)>,
 }
 
 impl Run<'_> {
@@ -136,6 +147,7 @@ impl Run<'_> {
         });
         let mut held = false;
         let mut complaint = None;
+        let mut moved = false;
         let status = loop {
             if self.cancel.load(Ordering::Relaxed) {
                 signal(&child, libc::SIGCONT);
@@ -148,7 +160,6 @@ impl Run<'_> {
                 held = paused;
                 signal(&child, if paused { libc::SIGSTOP } else { libc::SIGCONT });
             }
-            let mut moved = false;
             while let Ok(line) = inbox.try_recv() {
                 match line.strip_prefix(mark).and_then(|rest| rest.strip_prefix(' ')) {
                     Some(name) => {
@@ -161,7 +172,16 @@ impl Run<'_> {
                     None => {}
                 }
             }
-            if moved {
+            if self.reported.elapsed() >= REPORT_EVERY {
+                let read = self.input.as_mut().and_then(|(file, before)| Some(*before + file.stream_position().ok()?));
+                if let Some(read) = read.filter(|read| *read != self.progress.bytes) {
+                    self.progress.bytes = read;
+                    moved = true;
+                }
+            }
+            if moved && self.reported.elapsed() >= REPORT_EVERY {
+                moved = false;
+                self.reported = Instant::now();
                 self.sink.progress(self.progress.clone());
             }
             match child.try_wait() {
@@ -245,10 +265,26 @@ fn unpack(archive: &Path, into: &Path, run: &mut Run<'_>) -> io::Result<PathBuf>
     let name = archive.file_name().ok_or_else(|| io::Error::from(ErrorKind::InvalidFilename))?;
     let shown = name.to_string_lossy();
     let folder = OsString::from(stem(&shown).unwrap_or(&shown));
+    let input = if streamed(archive) {
+        let file = File::open(archive)?;
+        Some((file.try_clone()?, file))
+    } else {
+        None
+    };
     let staging = hidden_beside(into, name, ".extracting");
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let mut command = tool();
-    command.arg("-xvf").arg(archive).arg("-C").arg(&staging);
+    command.arg("-xvf");
+    match input {
+        Some((input, file)) => {
+            command.arg("-").stdin(input);
+            run.input = Some((file, run.progress.bytes));
+        }
+        None => {
+            command.arg(archive);
+        }
+    }
+    command.arg("-C").arg(&staging);
     let unpacked = run.drive(command, 'x').and_then(|()| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
@@ -261,15 +297,29 @@ fn unpack(archive: &Path, into: &Path, run: &mut Run<'_>) -> io::Result<PathBuf>
 }
 
 pub fn extract(archives: &[PathBuf], into: &Path, sink: &dyn Sink, cancel: &AtomicBool) -> Report {
-    let total: usize = archives.iter().map(|archive| count(archive, cancel)).sum();
-    let mut run = Run { sink, cancel, progress: Progress { total_items: total, ..Progress::default() } };
+    let size = |archive: &PathBuf| std::fs::metadata(archive).map_or(0, |meta| meta.len());
+    let by_bytes = archives.iter().any(|archive| streamed(archive));
+    let progress = if by_bytes {
+        let total_bytes = archives.iter().map(size).sum();
+        Progress { total_items: archives.len(), total_bytes, ..Progress::default() }
+    } else {
+        let total_items = archives.iter().map(|archive| count(archive, cancel)).sum();
+        Progress { total_items, ..Progress::default() }
+    };
+    let mut run = Run { sink, cancel, progress, reported: Instant::now(), input: None };
     let mut report = Report::default();
     sink.progress(run.progress.clone());
     for archive in archives {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        match unpack(archive, into, &mut run) {
+        let before = run.progress.bytes;
+        let unpacked = unpack(archive, into, &mut run);
+        run.input = None;
+        if by_bytes {
+            run.progress.bytes = before + size(archive);
+        }
+        match unpacked {
             Ok(dest) => report.done.push((archive.clone(), dest)),
             Err(err) if err.kind() == ErrorKind::Interrupted => break,
             Err(err) => report.failures.push(Failure::new(archive, &err)),
@@ -291,7 +341,8 @@ fn member(source: &Path) -> Option<(&Path, OsString)> {
 pub fn compress(sources: &[PathBuf], dest: &Path, format: Format, sink: &dyn Sink, cancel: &AtomicBool) -> Report {
     let mut report = Report::default();
     let total: usize = sources.iter().map(|source| tree_size_until(source, cancel).1 + 1).sum();
-    let mut run = Run { sink, cancel, progress: Progress { total_items: total, ..Progress::default() } };
+    let progress = Progress { total_items: total, ..Progress::default() };
+    let mut run = Run { sink, cancel, progress, reported: Instant::now(), input: None };
     sink.progress(run.progress.clone());
     let (Some(dir), Some(name), Some(first)) = (dest.parent(), dest.file_name(), sources.first()) else {
         return report;

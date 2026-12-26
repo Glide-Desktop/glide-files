@@ -85,6 +85,11 @@ impl App {
         self.entries.get(index).filter(|entry| entry.is_dir).map(|entry| entry.path.clone())
     }
 
+    fn drop_folder(&self, at: (f64, f64)) -> Option<PathBuf> {
+        let inside = self.in_content(Point::new(at.0 as f32, at.1 as f32));
+        inside.then(|| self.folder_at(at.0, at.1).unwrap_or_else(|| self.current.clone()))
+    }
+
     pub(super) fn drag_motion(&mut self, at: Point) {
         if self.drag.is_some() {
             self.track_drag(at);
@@ -241,10 +246,13 @@ impl App {
             dnd::Event::Ready(link) => self.dnd = Some(link),
             dnd::Event::Hover(at) => {
                 self.drop_target = at.and_then(|(x, y)| self.folder_at(x, y));
+                self.drop_refused = at.is_some_and(|at| self.drop_folder(at).is_none());
             }
             dnd::Event::Drop { paths, at, moved } => {
                 self.drop_target = None;
-                let target = self.folder_at(at.0, at.1).unwrap_or_else(|| self.current.clone());
+                let Some(target) = self.drop_folder(at) else {
+                    return Task::none();
+                };
                 let pointless = self.in_trash()
                     || paths.iter().any(|path| path == &target)
                     || paths.iter().all(|path| path.parent() == Some(target.as_path()));
@@ -258,7 +266,9 @@ impl App {
                 if self.in_trash() {
                     return Task::none();
                 }
-                let target = self.folder_at(at.0, at.1).unwrap_or_else(|| self.current.clone());
+                let Some(target) = self.drop_folder(at) else {
+                    return Task::none();
+                };
                 let lang = self.lang;
                 let name = match kind {
                     dnd::Dropped::Named { name: Some(name), .. } => name,

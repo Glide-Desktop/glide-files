@@ -56,7 +56,8 @@ fn images_get_a_cached_thumbnail_that_tracks_changes() {
     let thumb = make_in(&cache, &photo, "image/png", &[]).expect("thumbnail");
     let (width, height) = image::image_dimensions(&thumb).expect("dimensions");
     assert_eq!((width, height), (SIZE, SIZE / 2), "aspect ratio is kept");
-    assert_eq!(make_in(&cache, &photo, "image/png", &[]), Some(thumb));
+    assert_eq!(make_in(&cache, &photo, "image/png", &[]), Some(thumb.clone()));
+    assert_eq!(make_in(&cache, &thumb, "image/png", &[]), None, "a thumbnail gets no thumbnail of its own");
 
     let broken = dir.join("broken.png");
     std::fs::write(&broken, b"not a png").expect("broken");

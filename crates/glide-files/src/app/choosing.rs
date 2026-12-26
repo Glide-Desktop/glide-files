@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 use iced::widget::operation;
 
 use super::{App, Dialog, Message, Surfaces, ViewMode, file_name, quit};
-use crate::fs::unique_path;
+use crate::fs::operations::{occupied, unique_path};
 use crate::i18n::Key;
 use crate::widgets;
 
@@ -78,13 +78,7 @@ impl App {
                 if !request.files.iter().all(|name| crate::chooser::valid_name(name)) {
                     return self.notify(Key::ChooserBadName.text(self.lang).to_string(), None);
                 }
-                request
-                    .files
-                    .iter()
-                    .map(|name| {
-                        unique_path(&folder, std::ffi::OsStr::new(name.trim()), true, crate::fs::operations::occupied)
-                    })
-                    .collect()
+                free_names(&folder, &request.files)
             }
         };
         if request.mode == Mode::Open && !request.multiple {
@@ -105,5 +99,32 @@ impl App {
         };
         let db = &self.extensions.mime;
         self.entries.retain(|entry| chooser.shows(&entry.path, entry.is_dir, db));
+    }
+}
+
+fn free_names(folder: &Path, names: &[String]) -> Vec<PathBuf> {
+    let mut picked: Vec<PathBuf> = Vec::new();
+    for name in names {
+        let path = unique_path(folder, std::ffi::OsStr::new(name.trim()), true, |path| {
+            occupied(path) || picked.iter().any(|taken| taken == path)
+        });
+        picked.push(path);
+    }
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachments_with_one_name_get_a_file_each() {
+        let folder = std::env::temp_dir().join(format!("glide-attachments-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("image.png"), b"old").expect("file already there");
+        let names = ["image.png", "image.png", "notes.txt"].map(String::from);
+        let expected = ["image (1).png", "image (2).png", "notes.txt"].map(|name| folder.join(name));
+        assert_eq!(free_names(&folder, &names), expected);
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

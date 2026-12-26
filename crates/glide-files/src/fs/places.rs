@@ -124,6 +124,23 @@ pub fn mounted_drives(lang: Lang) -> Vec<Place> {
     drives
 }
 
+#[must_use]
+pub(crate) fn local_mounts() -> Vec<PathBuf> {
+    local_mounts_in(&std::fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+}
+
+fn local_mounts_in(table: &str) -> Vec<PathBuf> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (source, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            let local = source.starts_with("/dev/") || matches!(kind, "tmpfs" | "zfs");
+            local.then(|| super::jobs::mount_point(point))
+        })
+        .collect()
+}
+
 fn unescape_mount(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     let mut rest = field;
@@ -165,4 +182,22 @@ pub fn load_bookmarks() -> Vec<Place> {
             Some(Place::new(name, path, Icon::Folder))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_file_systems_are_searched_for_a_trash() {
+        let table = "/dev/nvme0n1p2 / ext4 rw 0 0\n\
+            tmpfs /tmp tmpfs rw 0 0\n\
+            /dev/sda1 /srv/my\\040data btrfs rw 0 0\n\
+            pool/home /tank zfs rw 0 0\n\
+            server:/export /nfs nfs4 rw 0 0\n\
+            systemd-1 /efi autofs rw 0 0\n\
+            proc /proc proc rw 0 0\n\
+            me@host:/ /remote fuse.sshfs rw 0 0\n";
+        assert_eq!(local_mounts_in(table), ["/", "/tmp", "/srv/my data", "/tank"].map(PathBuf::from));
+    }
 }
